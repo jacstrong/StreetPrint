@@ -3,10 +3,12 @@ export * from './png.ts';
 export * from './clean.ts';
 export * from './terrarium.ts';
 export * from './overpass.ts';
+export * from './osm-cache.ts';
 
 import { TerrariumSource } from './terrarium.ts';
-import { OverpassBuildingSource } from './overpass.ts';
-import type { BuildingSource, ElevationSource } from './types.ts';
+import { OverpassSource } from './overpass.ts';
+import { CachedOsmSource, createBrowserStore, type CachedOsmOptions } from './osm-cache.ts';
+import type { ElevationSource, OsmSource } from './types.ts';
 
 /** Registry keyed by ModelSpec.sources.elevation -- add new providers here. */
 export const elevationSources: Record<string, () => ElevationSource> = {
@@ -20,12 +22,30 @@ export function getElevationSource(id: string): ElevationSource {
 }
 
 /** Registry keyed by ModelSpec.sources.buildings. */
-export const buildingSources: Record<string, () => BuildingSource> = {
-  overpass: () => new OverpassBuildingSource(),
+export const osmSources: Record<string, () => OsmSource> = {
+  overpass: () => new OverpassSource(),
 };
 
-export function getBuildingSource(id: string): BuildingSource {
-  const factory = buildingSources[id];
-  if (!factory) throw new Error(`unknown building source: ${id}`);
-  return factory();
+/**
+ * An OSM source wrapped in the full caching, coalescing and throttling stack.
+ *
+ * Always prefer this over constructing OverpassSource directly -- the bare
+ * source has no protection against the request rates that get clients blocked.
+ * Instances are memoised so the cache is shared across callers.
+ */
+const cached = new Map<string, OsmSource>();
+
+export function getOsmSource(id: string, options: CachedOsmOptions = {}): OsmSource {
+  const memo = cached.get(id);
+  if (memo) return memo;
+
+  const factory = osmSources[id];
+  if (!factory) throw new Error(`unknown OSM source: ${id}`);
+
+  const source = new CachedOsmSource(factory(), {
+    store: options.store ?? createBrowserStore(),
+    ...options,
+  });
+  cached.set(id, source);
+  return source;
 }

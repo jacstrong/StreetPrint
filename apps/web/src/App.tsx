@@ -10,44 +10,48 @@ interface Preset {
   centre: [number, number];
   km: number;
   zExaggeration: number;
-  buildings: boolean;
+  city: boolean;
 }
 
+/** City presets turn on every map layer; landscape presets are terrain + water. */
 const PRESETS: Preset[] = [
-  { name: 'Downtown Seattle', centre: [-122.3340, 47.6062], km: 1.6, zExaggeration: 2,   buildings: true },
-  { name: 'Lower Manhattan',  centre: [ -74.0095, 40.7090], km: 1.6, zExaggeration: 2,   buildings: true },
-  { name: 'Chicago Loop',     centre: [ -87.6300, 41.8820], km: 1.8, zExaggeration: 2,   buildings: true },
-  { name: 'Paris (Louvre)',   centre: [   2.3364, 48.8600], km: 1.6, zExaggeration: 2,   buildings: true },
-  { name: 'Mount Rainier',    centre: [-121.7603, 46.8523], km: 14,  zExaggeration: 1,   buildings: false },
-  { name: 'Grand Canyon',     centre: [-112.1129, 36.0900], km: 15,  zExaggeration: 1,   buildings: false },
-  { name: 'Matterhorn',       centre: [   7.6586, 45.9763], km: 8,   zExaggeration: 1,   buildings: false },
+  { name: 'Seattle waterfront', centre: [-122.3460, 47.6055], km: 2,   zExaggeration: 2, city: true },
+  { name: 'Lower Manhattan',    centre: [ -74.0110, 40.7090], km: 2,   zExaggeration: 2, city: true },
+  { name: 'Chicago Loop',       centre: [ -87.6250, 41.8820], km: 2,   zExaggeration: 2, city: true },
+  { name: 'Paris (Louvre)',     centre: [   2.3364, 48.8600], km: 2,   zExaggeration: 2, city: true },
+  { name: 'Venice',             centre: [  12.3350, 45.4370], km: 2.4, zExaggeration: 3, city: true },
+  { name: 'Mount Rainier',      centre: [-121.7603, 46.8523], km: 14,  zExaggeration: 1, city: false },
+  { name: 'Grand Canyon',       centre: [-112.1129, 36.0900], km: 15,  zExaggeration: 1, city: false },
+  { name: 'Matterhorn',         centre: [   7.6586, 45.9763], km: 8,   zExaggeration: 1, city: false },
 ];
 
 export function App() {
   const restored = useMemo(() => specFromHash(location.hash), []);
 
   const [centre, setCentre] = useState<[number, number]>(() => {
-    if (!restored) return [-122.3340, 47.6062];
+    if (!restored) return [-122.3460, 47.6055];
     return [
       (restored.bbox.east + restored.bbox.west) / 2,
       (restored.bbox.north + restored.bbox.south) / 2,
     ];
   });
-  const [widthKm, setWidthKm] = useState(1.6);
-  const [heightKm, setHeightKm] = useState(1.6);
-  const [layers, setLayers] = useState(restored?.layers ?? { ...DEFAULT_SPEC.layers, buildings: true });
+  const [widthKm, setWidthKm] = useState(2);
+  const [heightKm, setHeightKm] = useState(2);
+  const [layers, setLayers] = useState(
+    restored?.layers ?? { ...DEFAULT_SPEC.layers, buildings: true, water: true, roads: true });
+  const [surface, setSurface] = useState(restored?.surface ?? DEFAULT_SPEC.surface);
   const [print, setPrint] = useState(restored?.print ?? DEFAULT_SPEC.print);
-  const [resolution, setResolution] = useState(restored?.resolution ?? 192);
-  const [label, setLabel] = useState(restored?.label ?? 'Downtown Seattle');
+  const [resolution, setResolution] = useState(restored?.resolution ?? 384);
+  const [label, setLabel] = useState(restored?.label ?? 'Seattle waterfront');
   const [wireframe, setWireframe] = useState(false);
   const [interacting, setInteracting] = useState(false);
   const [waterDepthM, setWaterDepthM] = useState<number | null>(restored?.waterDepthM ?? null);
 
   const spec: ModelSpec = useMemo(
     () => makeSpec(bboxFromCentre(centre[0], centre[1], widthKm, heightKm), {
-      print, resolution, label, layers, waterDepthM,
+      print, resolution, label, layers, surface, waterDepthM,
     }),
-    [centre, widthKm, heightKm, print, resolution, label, layers, waterDepthM],
+    [centre, widthKm, heightKm, print, resolution, label, layers, surface, waterDepthM],
   );
 
   // Every model is a permalink -- the same spec will drive server-side rendering.
@@ -65,7 +69,8 @@ export function App() {
     setWidthKm(p.km);
     setHeightKm(p.km);
     setLabel(p.name);
-    setLayers((l) => ({ ...l, buildings: p.buildings }));
+    setLayers((l) => ({ ...l, buildings: p.city, roads: p.city, water: true }));
+    setResolution(p.city ? 384 : 256);
     setPrint((s) => ({ ...s, zExaggeration: p.zExaggeration }));
   };
 
@@ -140,20 +145,58 @@ export function App() {
               onChange={(e) => setResolution(+e.target.value)} />
           </Field>
 
-          <label className="check">
-            <input type="checkbox" checked={waterDepthM !== null}
-              onChange={(e) => setWaterDepthM(e.target.checked ? 8 : null)} />
-            Limit water depth to 8 m
-          </label>
-
           <hr />
+          <h2 className="section">Map layers</h2>
+
+          <label className="check strong">
+            <input type="checkbox" checked={layers.water}
+              onChange={(e) => setLayers({ ...layers, water: e.target.checked })} />
+            Water
+          </label>
+          {layers.water && (
+            <>
+              <Field label="Water depth" value={`${surface.waterDropMm.toFixed(2)} mm`}>
+                <input type="range" min={0.2} max={3} step={0.05} value={surface.waterDropMm}
+                  onChange={(e) => setSurface({ ...surface, waterDropMm: +e.target.value })} />
+              </Field>
+              <Field label="Ripples" value={surface.waveAmplitudeMm === 0 ? 'off' : `${surface.waveAmplitudeMm.toFixed(2)} mm`}>
+                <input type="range" min={0} max={0.6} step={0.02} value={surface.waveAmplitudeMm}
+                  onChange={(e) => setSurface({ ...surface, waveAmplitudeMm: +e.target.value })} />
+              </Field>
+              <Field label="Ripple spacing" value={`${surface.waveSpacingMm.toFixed(1)} mm`}>
+                <input type="range" min={1.5} max={10} step={0.5} value={surface.waveSpacingMm}
+                  onChange={(e) => setSurface({ ...surface, waveSpacingMm: +e.target.value })} />
+              </Field>
+            </>
+          )}
+
+          <label className="check strong">
+            <input type="checkbox" checked={layers.roads}
+              onChange={(e) => setLayers({ ...layers, roads: e.target.checked })} />
+            Roads
+          </label>
+          {layers.roads && (
+            <>
+              <Field label="Road detail" value={ROAD_DETAIL[surface.maxRoadRank] ?? ''}>
+                <input type="range" min={0} max={6} step={1} value={surface.maxRoadRank}
+                  onChange={(e) => setSurface({ ...surface, maxRoadRank: +e.target.value })} />
+              </Field>
+              <Field label="Groove depth" value={`${surface.roadDepthMm.toFixed(2)} mm`}>
+                <input type="range" min={0.1} max={2} step={0.05} value={surface.roadDepthMm}
+                  onChange={(e) => setSurface({ ...surface, roadDepthMm: +e.target.value })} />
+              </Field>
+              <Field label="Minimum road width" value={`${surface.minRoadWidthMm.toFixed(1)} mm`}>
+                <input type="range" min={0.4} max={3} step={0.1} value={surface.minRoadWidthMm}
+                  onChange={(e) => setSurface({ ...surface, minRoadWidthMm: +e.target.value })} />
+              </Field>
+            </>
+          )}
 
           <label className="check strong">
             <input type="checkbox" checked={layers.buildings}
               onChange={(e) => setLayers({ ...layers, buildings: e.target.checked })} />
-            Buildings from OpenStreetMap
+            Buildings
           </label>
-
           {layers.buildings && (
             <>
               <Field label="Building height" value={`${print.buildingHeightScale.toFixed(2)}x`}>
@@ -170,6 +213,16 @@ export function App() {
               </Field>
             </>
           )}
+
+          {!layers.water && (
+            <label className="check">
+              <input type="checkbox" checked={waterDepthM !== null}
+                onChange={(e) => setWaterDepthM(e.target.checked ? 8 : null)} />
+              Limit water depth to 8 m
+            </label>
+          )}
+
+          <hr />
 
           <label className="check">
             <input type="checkbox" checked={wireframe} onChange={(e) => setWireframe(e.target.checked)} />
@@ -198,6 +251,18 @@ export function App() {
                       `${r.name}: ${r.report.boundaryEdges} boundary, ${r.report.nonManifoldEdges} non-manifold edges`,
                     ).join(' | ')}
               </div>
+
+              {summary.surface && (layers.water || layers.roads) && (
+                <dl className="stats">
+                  <Stat k="Surface grid" v={`${summary.surface.cellMm.toFixed(2)} mm / cell`} />
+                  {layers.water && (
+                    <Stat k="Water" v={`${((summary.surface.waterCells / summary.surface.totalCells) * 100).toFixed(1)}%`} />
+                  )}
+                  {layers.roads && (
+                    <Stat k="Roads" v={`${summary.surface.roadSegments.toLocaleString()} segments`} />
+                  )}
+                </dl>
+              )}
 
               {summary.buildings && (
                 <dl className="stats">
@@ -234,6 +299,11 @@ export function App() {
     </div>
   );
 }
+
+const ROAD_DETAIL: Record<number, string> = {
+  0: 'motorways', 1: '+ trunk', 2: '+ primary', 3: '+ secondary',
+  4: '+ tertiary', 5: '+ residential', 6: 'everything',
+};
 
 function Field({ label, value, children }: { label: string; value: string; children: React.ReactNode }) {
   return (

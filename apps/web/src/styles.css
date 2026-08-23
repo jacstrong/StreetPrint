@@ -129,7 +129,12 @@ body {
   color: var(--muted); font-size: 12px; cursor: pointer;
   margin-bottom: 10px;
 }
-.check.strong { color: var(--text); font-weight: 600; font-size: 13px; }
+.check.strong { color: var(--text); font-weight: 600; font-size: 13px; margin-top: 12px; }
+
+.section {
+  font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+  color: var(--muted); margin: 0 0 4px; font-weight: 600;
+}
 .check input { accent-color: var(--accent); }
 
 hr { border: none; border-top: 1px solid var(--line); margin: 14px 0; }

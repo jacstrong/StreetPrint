@@ -1,3 +1,8 @@
 packages:
   - 'packages/*'
   - 'apps/*'
+
+# esbuild's install script only fetches/verifies its platform binary, which tsx
+# and vite both need. pnpm blocks build scripts by default and asks explicitly.
+allowBuilds:
+  esbuild: true

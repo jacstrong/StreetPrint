@@ -1,87 +1,73 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { getBuildingSource, type BuildingFeature } from '@street-print/sources';
-import { makeSpec, DEFAULT_SPEC } from '@street-print/spec';
+/**
+ * End-to-end city models: terrain + water + roads + buildings.
+ *
+ * OSM responses are cached to out/.cache/osm, so re-running while iterating on
+ * geometry costs nothing and does not touch the network.
+ */
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { DEFAULT_SPEC, makeSpec } from '@street-print/spec';
 import { buildModel, exportModel } from '@street-print/pipeline';
+import { getOsmSource, type OsmFeatures } from '@street-print/sources';
 import { isPrintable } from '@street-print/core';
+import { createFileStore } from '../packages/sources/src/store-node.ts';
 
 const PLACES = [
-  { label: 'Downtown Seattle', bbox: { west: -122.3420, south: 47.6000, east: -122.3260, north: 47.6130 }, zExaggeration: 2 },
-  { label: 'Lower Manhattan',  bbox: { west:  -74.0170, south:  40.7020, east:  -74.0020, north:  40.7160 }, zExaggeration: 2 },
+  { label: 'Downtown Seattle', bbox: { west: -122.3420, south: 47.6000, east: -122.3260, north: 47.6130 } },
+  { label: 'Lower Manhattan',  bbox: { west:  -74.0170, south:  40.7020, east:  -74.0020, north:  40.7160 } },
+  { label: 'Venice',           bbox: { west:   12.3216, south:  45.4262, east:   12.3484, north:  45.4478 } },
 ];
 
 mkdirSync('out', { recursive: true });
-
-mkdirSync('out/.cache', { recursive: true });
-
-/**
- * Footprints are cached on disk between runs.
- *
- * Overpass is a free public service, and repeatedly re-fetching the same area
- * while iterating on geometry is both slow and rude -- enough of it earns a
- * connection-level block. Delete out/.cache to force a refresh.
- */
-async function footprints(label: string, bbox: Parameters<typeof makeSpec>[0]): Promise<BuildingFeature[]> {
-  const path = `out/.cache/${label.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.json`;
-  if (existsSync(path)) {
-    const cached = JSON.parse(readFileSync(path, 'utf8')) as BuildingFeature[];
-    console.log(`  (using ${cached.length} cached footprints from ${path})`);
-    return cached;
-  }
-  const fetched = await getBuildingSource('overpass').fetchBuildings(bbox);
-  writeFileSync(path, JSON.stringify(fetched));
-  return fetched;
-}
-
-/** Overpass rate-limits hard; give it room between areas. */
-const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
-let first = true;
+const store = createFileStore('out/.cache/osm');
 
 for (const place of PLACES) {
   const spec = makeSpec(place.bbox, {
     label: place.label,
-    resolution: 256,
-    layers: { ...DEFAULT_SPEC.layers, buildings: true },
-    print: { ...DEFAULT_SPEC.print, zExaggeration: place.zExaggeration, sizeMm: 180 },
-    // Both are coastal, and raw tile bathymetry would dominate the vertical range.
+    resolution: 512,
+    layers: { terrain: true, buildings: true, water: true, roads: true, label: false },
+    print: { ...DEFAULT_SPEC.print, sizeMm: 180, zExaggeration: 2 },
     waterDepthM: 8,
   });
 
   console.log(`\n=== ${place.label} ===`);
-  if (!first) await pause(5_000);
-  first = false;
-  const cached = await footprints(place.label, place.bbox).catch((e) => {
-    console.log(`  (footprint fetch failed: ${(e as Error).message.slice(0, 120)})`);
-    return undefined;
-  });
+
+  let features: OsmFeatures | undefined;
+  try {
+    features = await getOsmSource('overpass', { store }).fetchFeatures(place.bbox);
+    console.log(`  osm           ${features.buildings.length} buildings, ` +
+      `${features.water.length} water bodies, ${features.roads.length} roads`);
+  } catch (e) {
+    console.log(`  osm           FAILED: ${(e as Error).message.slice(0, 140)}`);
+  }
 
   const t0 = Date.now();
-  const r = await buildModel(spec, {
-    buildingFeatures: cached,
-    onProgress: (p) => { if (p.stage === 'buildings') process.stdout.write(`  ...${p.message}\r`); },
-  });
-  const b = r.buildings;
+  const r = await buildModel(spec, { features });
+  const a = r.analysis;
 
-  console.log(`  ground        ${(r.frame.widthM/1000).toFixed(2)} x ${(r.frame.heightM/1000).toFixed(2)} km  @ 1:${Math.round(r.analysis.scale).toLocaleString()}`);
-  console.log(`  min feature   ${r.analysis.minFeatureM.toFixed(1)} m`);
-  if (b) {
-    console.log(`  footprints    ${b.input.toLocaleString()} fetched -> ${b.placed.toLocaleString()} placed`);
-    console.log(`    heights     ${b.byHeightSource.tag} tagged | ${b.byHeightSource.levels} from levels | ${b.byHeightSource.inferred} inferred`);
-    console.log(`    adjusted    ${b.widened} widened | ${b.droppedTiny} too small | ${b.droppedOutside} outside | ${b.droppedBadGeometry} bad geometry`);
-    console.log(`    tallest     ${b.tallestM.toFixed(0)} m  (${(b.tallestM * r.frame.mmPerMeter * spec.print.zExaggeration).toFixed(1)} mm printed)`);
-    console.log(`    narrowest   ${b.narrowestM.toFixed(1)} m placed`);
-  } else {
-    console.log(`  footprints    UNAVAILABLE (terrain only) -- see warning below`);
+  console.log(`  ground        ${(r.frame.widthM / 1000).toFixed(2)} x ${(r.frame.heightM / 1000).toFixed(2)} km  @ 1:${Math.round(a.scale).toLocaleString()}`);
+  console.log(`  min feature   ${a.minFeatureM.toFixed(1)} m`);
+
+  if (r.surface) {
+    const s = r.surface;
+    const pct = (n: number) => ((n / s.totalCells) * 100).toFixed(1);
+    console.log(`  surface       ${s.cellMm.toFixed(3)} mm per cell`);
+    console.log(`    water       ${s.waterCells.toLocaleString()} cells (${pct(s.waterCells)}%) from ${s.waterPolygons} polygons${s.seaLevelUsed ? ' + sea level' : ''}`);
+    console.log(`    roads       ${s.roadCells.toLocaleString()} cells (${pct(s.roadCells)}%) from ${s.roadSegments.toLocaleString()} segments`);
+  }
+  if (r.buildings) {
+    const b = r.buildings;
+    console.log(`  buildings     ${b.placed.toLocaleString()} placed | ${b.byHeightSource.tag} tagged, ${b.byHeightSource.levels} levels, ${b.byHeightSource.inferred} inferred | tallest ${b.tallestM.toFixed(0)} m`);
   }
   for (const part of r.parts) {
     console.log(`  part ${part.name.padEnd(10)} ${part.report.triangles.toLocaleString().padStart(9)} tris | ` +
-      `watertight=${part.report.watertight} manifold=${part.report.manifold} outward=${part.report.outwardNormals} ` +
       `PRINTABLE=${isPrintable(part.report)}` +
       (part.report.boundaryEdges ? `  [${part.report.boundaryEdges} boundary edges]` : ''));
   }
-  console.log(`  total time    ${Date.now() - t0} ms`);
-  for (const w of r.analysis.warnings) console.log(`  [${w.level}] ${w.message}`);
+  console.log(`  model         ${r.frame.widthMm.toFixed(0)} x ${r.frame.heightMm.toFixed(0)} x ${(r.frame.baseThicknessMm + a.reliefMm).toFixed(1)} mm | ~${a.massTypicalG.toFixed(0)} g PLA`);
+  console.log(`  time          ${Date.now() - t0} ms`);
+  for (const w of a.warnings) console.log(`  [${w.level}] ${w.message}`);
 
   const file = exportModel(r, '3mf');
   writeFileSync(`out/${file.filename}`, file.bytes);
-  console.log(`  -> out/${file.filename} (${(file.bytes.byteLength/1024).toFixed(0)} KB)`);
+  console.log(`  -> out/${file.filename} (${(file.bytes.byteLength / 1024).toFixed(0)} KB)`);
 }

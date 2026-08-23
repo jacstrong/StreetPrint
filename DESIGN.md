@@ -136,7 +136,92 @@ nothing at all.** Suburbs are far worse. Height inference is not a nicety.
 
 ---
 
-## 5. Things that cost real time
+## 5. Staying welcome on Overpass
+
+Overpass is free infrastructure on donated hardware. During development a few
+hundred test requests earned a connection-level ban that outlasted several
+minutes of backoff -- a fair response. Everything below exists so that cannot
+happen again, and so the app stays usable when it does.
+
+**One request per rebuild, not three.** Buildings, water and roads come from a
+single combined query (`OverpassSource.fetchFeatures`). Splitting them into a
+source per layer tripled the request rate for no benefit.
+
+**Requests snap to a grid.** `snapBBox` rounds the bbox out to a fixed global
+lattice, so nudging the map reuses one fetch instead of issuing a new one per
+pixel. The lattice is global rather than derived from the request, so changing
+the area size does not shift every boundary and invalidate the cache. Step size
+is the largest ladder value at or under a quarter of the span, which bounds the
+overshoot at 1.5x per axis and typically lands near 1.2x.
+
+> The ladder must reach well below the smallest area anyone would print. An
+> earlier version bottomed out at 0.0025 deg and inflated a 200 m request by
+> **2.5x** -- fetching far more than the snapping saved.
+
+**Results persist.** IndexedDB in the browser, disk in Node, two-week TTL. OSM
+changes over days, so a reload or a restart costs nothing.
+
+**Concurrent callers share one round trip**, and outbound calls are serialised
+with a one-second floor between them.
+
+**A breaker opens after two consecutive failures** and refuses to call out at all
+for two minutes, with an error that explains itself. Hammering a service that is
+already struggling is exactly how the ban happened.
+
+**Client and server timeouts agree.** The query declares `[timeout:55]` and the
+client waits 65s. They must stay in step -- see the gotcha below.
+
+**Development uses the disk cache.** `scripts/buildings.ts` writes to
+`out/.cache/osm`, so iterating on geometry never touches the network. Delete
+that directory to force a refresh.
+
+None of this makes the public instances a sound basis for a product. A real
+deployment should run its own Overpass, or preprocess Overture into its own
+tiles. These mechanisms make development sustainable and the app degrade
+gracefully; they are not a licence to build a business on someone's donation.
+
+---
+
+## 6. Water and roads
+
+Both are **surface treatments carved into the elevation grid**, not separate
+solids. That is what makes them cheap and safe: the terrain builder still emits
+one watertight mesh, there is no CSG anywhere, and the shoreline and kerb edges
+come out of the same triangulation as the hillsides. It also means the layers
+compose -- roads stop at the water's edge because the water mask says so, not
+because two meshes were intersected.
+
+**Finding the sea is not an OSM problem.** Coastlines in OSM are *linear* ways,
+not polygons; the ocean is simply everything outside them, and assembling that
+locally is a real piece of work. The elevation raster already knows where the sea
+is, so `seaFromElevation` treats everything at or below zero as water. Inland
+lakes and rivers still come from OSM polygons, each flattened to its own level
+(a low percentile of the ground it covers, so the surface sits at the bank rather
+than partway up it).
+
+This also supersedes the water-depth clamp: with the water layer on, every
+sub-zero cell becomes a flat sea surface, so coarse bathymetry can no longer
+distort the model.
+
+**Ripples follow the shore.** A chamfer distance transform inward from the bank
+drives a sinusoid, so the bands are concentric with the coastline the way water
+is drawn on a printed map, rather than being a flat diagonal hatch. Amplitude is
+clamped to 80% of the water drop, or ripples crest above the shoreline and water
+spills onto the land.
+
+**Roads are grooves cut by a distance field**, so the walls taper instead of
+stair-stepping across the raster. Widths come from `width`, then `lanes` x 3.2 m,
+then a per-class default. Service roads, footpaths and cycleways are excluded at
+the query -- they are never resolvable at these scales and they dominate the
+response size in a city.
+
+> Venice is the instructive case: 4,103 roads fetched, 6 of them drawn. Its
+> streets are `pedestrian`, which is rank 6, above the default cut-off of 5. The
+> road-detail control exists for exactly this.
+
+---
+
+## 7. Things that cost real time
 
 Each of these is a trap that looks like it works until it doesn't.
 
@@ -216,6 +301,32 @@ frame for screenshots.
   runs. Errors report every endpoint's status separately so an outage is not
   mistaken for a rate limit.
 
+### A groove narrower than one raster cell cannot be cut
+No cell centre ever falls close enough to the centreline, so the road comes out
+as a shallow smudge -- measured at 0.34 mm where 0.5 mm was asked for -- and will
+not survive the nozzle. Road half-width is floored at one cell so every road has
+a properly cut core whatever the resolution, and `effectiveMinRoadMm` reports
+what was actually achievable so the UI can say when the grid is too coarse.
+
+### Client and server timeouts must agree
+An early version told Overpass `[timeout:60]` while aborting at 25 s. Heavy
+queries were cancelled just as the server finished the expensive part, then
+retried -- making it do the same work again, against every mirror in turn. Venice
+took 45 s to fail this way; with the timeouts aligned it succeeds in 8 s.
+
+Relatedly, **504 is not a retryable error**. It means the server itself gave up
+part way through, so the query was too expensive for it; re-running exactly that
+query elsewhere just makes more machines fail the same way. One Manhattan fetch
+burned 140 s discovering this. It now fails fast with a message that says whether
+to shrink the area or simply wait.
+
+### `.finally()` re-throws, and an unhandled rejection is not harmless
+Cache bookkeeping was attached with `pending.finally(() => map.delete(key))`.
+`finally` passes the original failure through, and with nothing attached that
+became an unhandled rejection on *every failed fetch* -- console noise in the
+browser and a hard crash in Node, entirely separate from the caller's own error
+handling. The tests caught it; nothing else would have.
+
 ### earcut fails silently on self-intersecting input
 OSM does contain self-intersecting outlines. `deviation()` compares triangulated
 area against polygon area and catches it for free; those footprints are skipped
@@ -234,7 +345,7 @@ the water layer can distinguish water from low land.
 
 ---
 
-## 6. Performance
+## 8. Performance
 
 Measured on a 40 km area at 640 samples (801k triangles), after the validator
 rewrite:
@@ -260,7 +371,7 @@ Three things keep the UI responsive:
 
 ---
 
-## 7. Print scale governs what is possible
+## 9. Print scale governs what is possible
 
 At 150 mm covering 2 km the scale is ~1:13,000, so 1 m of ground is 0.075 mm:
 
@@ -287,7 +398,7 @@ terrain but true-scale buildings, or skyscrapers become absurd.
 
 ---
 
-## 8. Testing
+## 10. Testing
 
 27 tests, run with `pnpm test`. The valuable ones are not the happy paths:
 
@@ -305,7 +416,7 @@ write real files; they are the end-to-end check.
 
 ---
 
-## 9. Roadmap
+## 11. Roadmap
 
 1. **Water** — recessed flat planes from OSM. Biggest visual upgrade per unit of
    effort for anywhere coastal, and it is what would let water-depth clamping

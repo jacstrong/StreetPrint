@@ -35,7 +35,6 @@ export interface ElevationSource {
   fetchGrid(bbox: BBox, samplesAcross: number, opts?: FetchOptions): Promise<ElevationGrid>;
 }
 
-/** Reserved for the buildings slice -- defined now so the seam exists. */
 export interface BuildingFeature {
   /** Outer ring, [lon, lat] pairs, closed. */
   ring: number[][];
@@ -47,9 +46,47 @@ export interface BuildingFeature {
   name?: string;
 }
 
-export interface BuildingSource {
+/** A closed water area: lake, reservoir, river polygon. Rings are [lon, lat]. */
+export interface WaterFeature {
+  ring: number[][];
+  holes?: number[][][];
+  kind?: string;
+  name?: string;
+}
+
+/** A road centreline. Width is real metres, however it was determined. */
+export interface RoadFeature {
+  /** Polyline of [lon, lat] pairs. */
+  line: number[][];
+  widthM: number;
+  /** OSM highway value, so the UI can filter by importance. */
+  kind: string;
+  /** Rank 0 = motorway, rising to minor streets. Drives which roads survive. */
+  rank: number;
+  name?: string;
+  widthSource: 'tag' | 'lanes' | 'default';
+}
+
+/** Everything one Overpass round trip returns. */
+export interface OsmFeatures {
+  buildings: BuildingFeature[];
+  water: WaterFeature[];
+  roads: RoadFeature[];
+  /** Bbox actually fetched, which is a superset of the one requested. */
+  bbox: BBox;
+  fetchedAt: number;
+}
+
+/**
+ * One source for every OSM-derived layer.
+ *
+ * Deliberately not one source per layer: three layers meant three Overpass
+ * round trips per rebuild, and Overpass is a free service that blocks clients
+ * who behave like that.
+ */
+export interface OsmSource {
   readonly id: string;
   readonly name: string;
   readonly attribution: string;
-  fetchBuildings(bbox: BBox, opts?: FetchOptions): Promise<BuildingFeature[]>;
+  fetchFeatures(bbox: BBox, opts?: FetchOptions): Promise<OsmFeatures>;
 }

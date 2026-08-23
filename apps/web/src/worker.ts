@@ -15,6 +15,8 @@ export interface PartGeometry {
   name: string;
   positions: Float32Array;
   indices: Uint32Array;
+  /** Per-vertex map layer, so the preview can colour water and roads. */
+  classes?: Uint8Array;
 }
 export interface ResultMessage {
   type: 'result'; id: number;
@@ -34,6 +36,7 @@ export interface BuildSummary {
   /** Per-part topology verdicts, in the same order as `parts`. */
   reports: Array<{ name: string; report: BuildResult['parts'][number]['report'] }>;
   buildings: BuildResult['buildings'];
+  surface: BuildResult['surface'];
   gridWidth: number;
   gridHeight: number;
   gridResolutionM: number;
@@ -80,8 +83,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       name: part.name,
       positions: Float32Array.from(part.mesh.positions),
       indices: Uint32Array.from(part.mesh.indices),
+      classes: part.vertexClasses ? Uint8Array.from(part.vertexClasses) : undefined,
     }));
-    const transfer = parts.flatMap((p) => [p.positions.buffer, p.indices.buffer]);
+    const transfer = parts.flatMap((p) =>
+      p.classes ? [p.positions.buffer, p.indices.buffer, p.classes.buffer]
+                : [p.positions.buffer, p.indices.buffer]);
 
     post({
       type: 'result', id: msg.id, parts,
@@ -90,6 +96,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         analysis: result.analysis,
         reports: result.parts.map((p) => ({ name: p.name, report: p.report })),
         buildings: result.buildings,
+        surface: result.surface,
         gridWidth: result.grid.width,
         gridHeight: result.grid.height,
         gridResolutionM: result.grid.resolutionM,

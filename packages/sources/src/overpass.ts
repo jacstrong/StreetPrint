@@ -1,5 +1,7 @@
 import type { BBox } from '@street-print/spec';
-import type { BuildingFeature, BuildingSource, FetchOptions } from './types.ts';
+import type {
+  BuildingFeature, FetchOptions, OsmFeatures, OsmSource, RoadFeature, WaterFeature,
+} from './types.ts';
 
 /**
  * Public Overpass instances, tried in order. All are CORS-enabled.
@@ -25,12 +27,31 @@ const ENDPOINTS = [
  */
 const USER_AGENT = 'street-print/0.1';
 
-/** Overpass reports overload as 429 and its own internal timeouts as 5xx. */
-const RETRYABLE = new Set([429, 500, 502, 503, 504]);
-const ROUNDS = 3;
-const BACKOFF_MS = [1000, 3000];
-/** Ceiling on one attempt. Real queries take seconds; a dead host takes forever. */
-const ATTEMPT_TIMEOUT_MS = 25_000;
+/**
+ * Overpass reports transient trouble as 429 and 5xx.
+ *
+ * 504 is deliberately absent: it means the server itself gave up part way
+ * through, so the query was too expensive for it. Re-running exactly that query
+ * -- here or against a mirror -- just makes more machines grind through the same
+ * work before failing the same way.
+ */
+const RETRYABLE = new Set([429, 500, 502, 503]);
+const TOO_HEAVY = 504;
+const ROUNDS = 2;
+const BACKOFF_MS = [1500];
+
+/**
+ * Server-side query budget, in seconds, and the matching client ceiling.
+ *
+ * These must agree. An earlier version told Overpass `[timeout:60]` while
+ * aborting at 25s, so a heavy query was cancelled just as the server finished
+ * the expensive part -- then retried, making it do the same work again. Giving
+ * the client a little more room than the server means the server is always the
+ * one to decide a query is too much.
+ */
+const QUERY_TIMEOUT_S = 55;
+const ATTEMPT_TIMEOUT_MS = (QUERY_TIMEOUT_S + 10) * 1000;
+
 /**
  * Ceiling on the whole fetch, across every retry and mirror.
  *
@@ -38,7 +59,7 @@ const ATTEMPT_TIMEOUT_MS = 25_000;
  * the caller hears anything -- minutes of a spinner for a model whose terrain
  * was ready in under a second. Bounded failure beats exhaustive retrying.
  */
-const TOTAL_BUDGET_MS = 45_000;
+const TOTAL_BUDGET_MS = 140_000;
 
 /**
  * Storey heights by building type, in metres.
@@ -78,6 +99,31 @@ const DEFAULT_LEVELS: Record<string, number> = {
 };
 const FALLBACK_LEVELS = 2;
 
+/**
+ * Road classes worth printing, with fallback widths in metres.
+ *
+ * Service roads, footpaths and cycleways are excluded at the query: they are
+ * never resolvable at these scales and they dominate the response size in a
+ * city. Rank orders importance so the UI can thin the network down as the
+ * printed scale gets coarser.
+ */
+const ROAD_CLASSES: Record<string, { rank: number; widthM: number }> = {
+  motorway: { rank: 0, widthM: 24 },  motorway_link: { rank: 1, widthM: 9 },
+  trunk: { rank: 1, widthM: 18 },     trunk_link: { rank: 2, widthM: 8 },
+  primary: { rank: 2, widthM: 15 },   primary_link: { rank: 3, widthM: 7 },
+  secondary: { rank: 3, widthM: 12 }, secondary_link: { rank: 4, widthM: 7 },
+  tertiary: { rank: 4, widthM: 10 },  tertiary_link: { rank: 5, widthM: 6 },
+  residential: { rank: 5, widthM: 8 },
+  unclassified: { rank: 5, widthM: 7 },
+  living_street: { rank: 6, widthM: 6 },
+  pedestrian: { rank: 6, widthM: 5 },
+};
+
+const ROAD_FILTER = Object.keys(ROAD_CLASSES).join('|');
+
+/** Typical width of one traffic lane, for deriving width from a lane count. */
+const LANE_WIDTH_M = 3.2;
+
 interface OverpassNode { lat: number; lon: number }
 interface OverpassElement {
   type: 'way' | 'relation' | 'node';
@@ -87,30 +133,53 @@ interface OverpassElement {
   members?: Array<{ type: string; role: string; geometry?: OverpassNode[] }>;
 }
 
-export class OverpassBuildingSource implements BuildingSource {
+export class OverpassSource implements OsmSource {
   readonly id = 'overpass';
   readonly name = 'OpenStreetMap (Overpass)';
   readonly attribution = 'Buildings: (c) OpenStreetMap contributors (ODbL)';
 
-  constructor(private endpoints = ENDPOINTS, private timeoutS = 60) {}
+  constructor(private endpoints = ENDPOINTS, private timeoutS = QUERY_TIMEOUT_S) {}
 
-  async fetchBuildings(bbox: BBox, opts: FetchOptions = {}): Promise<BuildingFeature[]> {
+  async fetchFeatures(bbox: BBox, opts: FetchOptions = {}): Promise<OsmFeatures> {
     const bb = `${bbox.south},${bbox.west},${bbox.north},${bbox.east}`;
+
+    // One round trip for every layer. Three separate queries tripled the
+    // request rate against a free service for no benefit.
     const query =
-      `[out:json][timeout:${this.timeoutS}];` +
-      `(way["building"](${bb});relation["building"]["type"="multipolygon"](${bb}););` +
-      `out tags geom;`;
+      `[out:json][timeout:${this.timeoutS}];(` +
+        `way["building"](${bb});` +
+        `relation["building"]["type"="multipolygon"](${bb});` +
+        `way["natural"="water"](${bb});` +
+        `relation["natural"="water"]["type"="multipolygon"](${bb});` +
+        `way["landuse"="reservoir"](${bb});` +
+        `way["waterway"="riverbank"](${bb});` +
+        `way["highway"~"^(${ROAD_FILTER})$"](${bb});` +
+      `);out tags geom;`;
 
     opts.onProgress?.(0, 1);
     const json = await this.request(query, opts.signal);
     opts.onProgress?.(1, 1);
 
-    const features: BuildingFeature[] = [];
+    const buildings: BuildingFeature[] = [];
+    const water: WaterFeature[] = [];
+    const roads: RoadFeature[] = [];
+
     for (const el of (json.elements ?? []) as OverpassElement[]) {
-      const feature = el.type === 'way' ? fromWay(el) : fromRelation(el);
-      if (feature) features.push(feature);
+      const tags = el.tags ?? {};
+
+      if (tags.highway) {
+        const road = toRoad(el, tags);
+        if (road) roads.push(road);
+      } else if (tags.building) {
+        const b = el.type === 'way' ? fromWay(el) : fromRelation(el);
+        if (b) buildings.push(b);
+      } else if (isWater(tags)) {
+        const w = el.type === 'way' ? fromWay(el) : fromRelation(el);
+        if (w) water.push({ ring: w.ring, holes: w.holes, kind: waterKind(tags), name: w.name });
+      }
     }
-    return features;
+
+    return { buildings, water, roads, bbox, fetchedAt: Date.now() };
   }
 
   private async request(query: string, signal?: AbortSignal): Promise<{ elements?: unknown[]; remark?: string }> {
@@ -143,8 +212,9 @@ export class OverpassBuildingSource implements BuildingSource {
           });
 
           if (!res.ok) {
+            if (res.status === TOO_HEAVY) throw new Error(tooHeavy());
             // 4xx other than rate limiting means the query itself is wrong;
-            // retrying it nine times across three hosts helps nobody.
+            // retrying it repeatedly across hosts helps nobody.
             if (!RETRYABLE.has(res.status)) {
               const body = (await res.text()).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
               throw new Error(`Overpass rejected the query (HTTP ${res.status}): ${body.slice(0, 200)}`);
@@ -162,12 +232,16 @@ export class OverpassBuildingSource implements BuildingSource {
           return json;
         } catch (err) {
           // Our own budget firing looks like an abort; the caller's does not.
-          if ((err as Error)?.name === 'AbortError' && signal?.aborted) throw err;
+          if (signal?.aborted) throw err;
           if ((err as Error)?.message?.startsWith('Overpass rejected')) throw err;
-          const why = (err as Error)?.name === 'TimeoutError' || (err as Error)?.name === 'AbortError'
-            ? 'timed out'
-            : `unreachable (${(err as Error).message})`;
-          failures.set(host(endpoint), why);
+          if ((err as Error)?.message?.startsWith(TOO_HEAVY_PREFIX)) throw err;
+          // A timeout means the query was too heavy, not that the host is bad.
+          // Retrying it against every mirror just makes several servers grind
+          // through the same work, so stop and tell the user something useful.
+          if ((err as Error)?.name === 'TimeoutError' || (err as Error)?.name === 'AbortError') {
+            throw new Error(tooHeavy());
+          }
+          failures.set(host(endpoint), `unreachable (${(err as Error).message})`);
         }
       }
 
@@ -177,6 +251,14 @@ export class OverpassBuildingSource implements BuildingSource {
 
     throw new Error(describe(failures));
   }
+}
+
+const TOO_HEAVY_PREFIX = 'OpenStreetMap could not return this area';
+
+function tooHeavy(): string {
+  return `${TOO_HEAVY_PREFIX} within ${QUERY_TIMEOUT_S}s. Either it holds an unusual amount ` +
+    `of map data, or the public servers are busy. Try a smaller area, or the same one again ` +
+    `in a minute.`;
 }
 
 function describe(failures: Map<string, string>): string {
@@ -333,3 +415,52 @@ function parseNumber(raw: string | undefined): number | null {
 
 /** Guards against typos like `height=1000` on a corner shop. */
 const clampHeight = (m: number) => Math.max(1.5, Math.min(830, m));
+
+function isWater(tags: Record<string, string>): boolean {
+  return tags.natural === 'water'
+    || tags.landuse === 'reservoir'
+    || tags.waterway === 'riverbank';
+}
+
+function waterKind(tags: Record<string, string>): string {
+  return tags.water ?? tags.natural ?? tags.landuse ?? tags.waterway ?? 'water';
+}
+
+function toRoad(el: OverpassElement, tags: Record<string, string>): RoadFeature | null {
+  if (el.type !== 'way' || !el.geometry || el.geometry.length < 2) return null;
+  const spec = ROAD_CLASSES[tags.highway];
+  if (!spec) return null;
+
+  const { widthM, widthSource } = roadWidth(tags, spec.widthM);
+  return {
+    line: el.geometry.map((n) => [n.lon, n.lat]),
+    widthM,
+    widthSource,
+    kind: tags.highway,
+    rank: spec.rank,
+    name: tags.name,
+  };
+}
+
+/**
+ * Road width, preferring what the data says over what the class implies.
+ *
+ * A tagged `width` wins; failing that a lane count is a good proxy, since a
+ * six-lane secondary really is twice a two-lane one and that difference is
+ * visible at print scale.
+ */
+function roadWidth(
+  tags: Record<string, string>, fallbackM: number,
+): { widthM: number; widthSource: RoadFeature['widthSource'] } {
+  const tagged = parseLength(tags.width ?? tags['carriageway_width']);
+  if (tagged !== null && tagged > 0.5 && tagged < 100) {
+    return { widthM: tagged, widthSource: 'tag' };
+  }
+
+  const lanes = parseNumber(tags.lanes);
+  if (lanes !== null && lanes >= 1 && lanes <= 24) {
+    return { widthM: lanes * LANE_WIDTH_M, widthSource: 'lanes' };
+  }
+
+  return { widthM: fallbackM, widthSource: 'default' };
+}

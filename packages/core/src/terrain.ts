@@ -2,6 +2,7 @@ import type { PrintSettings } from '@street-print/spec';
 import { MeshBuilder, type TriMesh } from './mesh.ts';
 import { elevToMm, makeFrame, type ModelFrame } from './frame.ts';
 import { latToMercY } from './geo.ts';
+import { SIDE } from './surface.ts';
 
 /** Minimal shape terrain needs; ElevationGrid from @street-print/sources satisfies it. */
 export interface HeightGrid {
@@ -16,6 +17,12 @@ export interface HeightGrid {
 export interface TerrainSolid {
   mesh: TriMesh;
   frame: ModelFrame;
+  /**
+   * Per-vertex LAND / WATER / ROAD / SIDE, when surface classes were supplied.
+   * Carries the map layers through to the preview so it can colour them; the
+   * printed geometry is unaffected.
+   */
+  vertexClasses?: Uint8Array;
 }
 
 /**
@@ -26,7 +33,9 @@ export interface TerrainSolid {
  * the base is a fan over a ring that sits directly beneath them. Every wall
  * vertex is shared with either the surface or the base, so no seam can open.
  */
-export function buildTerrainSolid(grid: HeightGrid, print: PrintSettings): TerrainSolid {
+export function buildTerrainSolid(
+  grid: HeightGrid, print: PrintSettings, cellClasses?: Uint8Array,
+): TerrainSolid {
   const { width: W, height: H, data } = grid;
   if (W < 2 || H < 2) throw new Error('grid must be at least 2x2');
   if (print.baseThicknessMm <= 0) throw new Error('baseThicknessMm must be positive');
@@ -88,7 +97,15 @@ export function buildTerrainSolid(grid: HeightGrid, print: PrintSettings): Terra
     mb.addTriangle(centre, base[(k + 1) % n], base[k]);
   }
 
-  return { mesh: mb.build(), frame };
+  let vertexClasses: Uint8Array | undefined;
+  if (cellClasses) {
+    // Top vertices map one-to-one onto grid cells; the skirt and base do not
+    // belong to any map layer, so they get their own class.
+    vertexClasses = new Uint8Array(mb.vertexCount).fill(SIDE);
+    vertexClasses.set(cellClasses.subarray(0, W * H), 0);
+  }
+
+  return { mesh: mb.build(), frame, vertexClasses };
 }
 
 /**

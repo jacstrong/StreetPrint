@@ -1,15 +1,17 @@
 import type { ModelSpec, PrintSettings } from '@street-print/spec';
 import { isValidBBox } from '@street-print/spec';
 import {
-  analysePrint, buildBuildingSolids, buildTerrainSolid, exportStl, exportThreeMf, validateMesh,
-  type BuildingStats, type ModelFrame, type MeshReport, type PrintAnalysis, type TriMesh,
+  analysePrint, applySurfaceLayers, buildBuildingSolids, buildTerrainSolid,
+  exportStl, exportThreeMf, makeFrame, validateMesh,
+  type BuildingStats, type ModelFrame, type MeshReport, type PrintAnalysis,
+  type SurfaceStats, type TriMesh,
 } from '@street-print/core';
 import {
-  getBuildingSource, getElevationSource,
-  type BuildingFeature, type ElevationGrid,
+  getElevationSource, getOsmSource,
+  type OsmFeatures, type ElevationGrid,
 } from '@street-print/sources';
 
-export type Stage = 'fetching' | 'buildings' | 'meshing' | 'validating' | 'done';
+export type Stage = 'fetching' | 'features' | 'meshing' | 'validating' | 'done';
 
 export interface Progress {
   stage: Stage;
@@ -23,12 +25,11 @@ export interface BuildOptions {
   onProgress?: (p: Progress) => void;
   cache?: ElevationCache;
   /**
-   * Pre-fetched footprints, used instead of hitting the network.
+   * Pre-fetched OSM features, used instead of hitting the network.
    *
-   * For tests, for development against a free public service that should not be
-   * hammered, and for a future server that maintains its own building database.
+   * For tests, and for a future server that maintains its own OSM database.
    */
-  buildingFeatures?: BuildingFeature[];
+  features?: OsmFeatures;
 }
 
 /**
@@ -73,6 +74,8 @@ export interface ModelPart {
   name: string;
   mesh: TriMesh;
   report: MeshReport;
+  /** Per-vertex map layer, for preview colouring. Terrain only. */
+  vertexClasses?: Uint8Array;
 }
 
 export interface BuildResult {
@@ -86,6 +89,7 @@ export interface BuildResult {
   /** True when the elevation raster came from cache rather than the network. */
   cached: boolean;
   buildings: BuildingStats | null;
+  surface: SurfaceStats | null;
 }
 
 /**
@@ -118,24 +122,87 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
     opts.cache?.set(key, grid);
   }
 
+  // --- One Overpass round trip covers buildings, water and roads.
+  const wantsOsm = spec.layers.buildings || spec.layers.water || spec.layers.roads;
+  let features: OsmFeatures | null = opts.features ?? null;
+  let osmError: string | null = null;
+
+  if (wantsOsm && !features) {
+    signal?.throwIfAborted();
+    report('features', -1, 'Fetching map features');
+    const source = getOsmSource(spec.sources.buildings);
+    try {
+      features = await source.fetchFeatures(spec.bbox, { signal });
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') throw err;
+      // A layer failing must not cost the user their terrain.
+      osmError = (err as Error).message;
+    }
+  }
+
   signal?.throwIfAborted();
-  report('meshing', -1, 'Building terrain solid');
+  report('meshing', -1, 'Building terrain');
 
   // Clamping produces a new grid rather than mutating the cached one.
-  const working = spec.waterDepthM != null && grid.minM < -spec.waterDepthM
+  const clamped = spec.waterDepthM != null && grid.minM < -spec.waterDepthM
     ? clampWaterDepth(grid, spec.waterDepthM)
     : grid;
 
-  const { mesh, frame } = buildTerrainSolid(working, spec.print);
+  // Surface layers are carved in printed millimetres, so the horizontal scale
+  // has to be known first. It depends only on the ground extent and the target
+  // size, never on elevation, so a provisional frame is exact for this purpose.
+  const provisional = makeFrame(clamped.bbox, clamped.minM, clamped.maxM, spec.print);
+
+  const waterInput = spec.layers.water ? (features?.water ?? []) : [];
+  const roadInput = spec.layers.roads
+    ? (features?.roads ?? []).filter((r) => r.rank <= spec.surface.maxRoadRank)
+    : [];
+
+  const carved = (spec.layers.water || spec.layers.roads)
+    ? applySurfaceLayers(
+        clamped,
+        {
+          mmPerMeter: provisional.mmPerMeter,
+          zExaggeration: provisional.zExaggeration,
+          widthMm: provisional.widthMm,
+        },
+        waterInput,
+        roadInput,
+        {
+          seaLevelM: spec.layers.water && spec.surface.seaFromElevation ? 0 : null,
+          waterDropMm: spec.surface.waterDropMm,
+          waveAmplitudeMm: spec.surface.waveAmplitudeMm,
+          waveSpacingMm: spec.surface.waveSpacingMm,
+          roadDepthMm: spec.layers.roads ? spec.surface.roadDepthMm : 0,
+          minRoadWidthMm: spec.surface.minRoadWidthMm,
+        },
+      )
+    : null;
+
+  const working = carved?.grid ?? clamped;
+  const surface = carved?.stats ?? null;
+
+  const { mesh, frame, vertexClasses } = buildTerrainSolid(working, spec.print, carved?.classes);
 
   report('validating', -1, 'Checking mesh for printability');
   const meshReport = validateMesh(mesh);
-  const parts: ModelPart[] = [{ name: 'terrain', mesh, report: meshReport }];
+  const parts: ModelPart[] = [{ name: 'terrain', mesh, report: meshReport, vertexClasses }];
 
   const analysis = analysePrint(frame, meshReport, spec.print);
   const attribution = [grid.attribution];
+  if (features) attribution.push(getOsmSource(spec.sources.buildings).attribution);
 
-  if (spec.waterDepthM == null && grid.minM < -30) {
+  if (osmError) {
+    analysis.warnings.push({
+      level: 'error', code: 'osm-unavailable',
+      message: `Map features could not be loaded, so this is terrain only. ${osmError}`,
+    });
+  }
+
+  // With the water layer on, every sub-zero cell becomes a flat sea surface, so
+  // the bathymetry cannot distort the model and the clamp is redundant.
+  const waterHandlesDepth = spec.layers.water && spec.surface.seaFromElevation;
+  if (spec.waterDepthM == null && !waterHandlesDepth && grid.minM < -30) {
     analysis.warnings.push({
       level: 'info', code: 'deep-water',
       message: `The source data puts water here at ${Math.abs(grid.minM).toFixed(0)} m deep, ` +
@@ -144,37 +211,17 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
     });
   }
 
-  // --- Additional layers become sibling parts, all sharing `frame` so they stay
-  //     in register with the terrain and with each other.
+  describeSurface(surface, spec, analysis, roadInput.length);
+
+  // --- Buildings become a sibling part, sharing the same frame.
   let buildings: BuildingStats | null = null;
 
-  if (spec.layers.buildings) {
-    signal?.throwIfAborted();
-    report('buildings', -1, 'Fetching building footprints');
-    const source = getBuildingSource(spec.sources.buildings);
-
-    // A layer failing must not cost the user their terrain. Overpass is a free
-    // public service that rate-limits and goes down; degrade to what we have and
-    // say so, rather than throwing away a model that is otherwise complete.
-    let features: BuildingFeature[] = [];
-    let fetchFailed = false;
-    try {
-      features = opts.buildingFeatures ?? await source.fetchBuildings(spec.bbox, { signal });
-      attribution.push(source.attribution);
-    } catch (err) {
-      if ((err as Error)?.name === 'AbortError') throw err;
-      fetchFailed = true;
-      analysis.warnings.push({
-        level: 'error', code: 'buildings-unavailable',
-        message: `Buildings could not be loaded, so this is terrain only. ` +
-          `${(err as Error).message}`,
-      });
-    }
-
-    if (features.length > MAX_BUILDINGS) {
-      // Keep the largest footprints: they carry the character of the skyline,
-      // and dropping small ones is what a coarser print would do anyway.
-      features = [...features]
+  if (spec.layers.buildings && features) {
+    let footprints = features.buildings;
+    if (footprints.length > MAX_BUILDINGS) {
+      // Keep the largest: they carry the character of the skyline, and dropping
+      // small ones is what a coarser print would do anyway.
+      footprints = [...footprints]
         .sort((a, b) => footprintArea(b.ring) - footprintArea(a.ring))
         .slice(0, MAX_BUILDINGS);
       analysis.warnings.push({
@@ -184,27 +231,21 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
       });
     }
 
-    if (!fetchFailed) {
-      signal?.throwIfAborted();
-      report('meshing', -1, `Extruding ${features.length.toLocaleString()} buildings`);
-      const built = buildBuildingSolids(features, frame, working, spec.print);
-      buildings = built.stats;
+    signal?.throwIfAborted();
+    report('meshing', -1, `Extruding ${footprints.length.toLocaleString()} buildings`);
+    const built = buildBuildingSolids(footprints, frame, working, spec.print);
+    buildings = built.stats;
 
-      if (built.stats.placed > 0) {
-        parts.push({
-          name: 'buildings',
-          mesh: built.mesh,
-          report: validateMesh(built.mesh),
-        });
-      }
-      describeBuildings(built.stats, analysis, spec.print.thinBuildings);
+    if (built.stats.placed > 0) {
+      parts.push({ name: 'buildings', mesh: built.mesh, report: validateMesh(built.mesh) });
     }
+    describeBuildings(built.stats, analysis, spec.print.thinBuildings);
   }
 
-  if (spec.layers.water || spec.layers.roads || spec.layers.label) {
+  if (spec.layers.label) {
     analysis.warnings.push({
       level: 'info', code: 'layer-pending',
-      message: 'Water, roads and base labels are not implemented yet.',
+      message: 'Base labels are not implemented yet.',
     });
   }
 
@@ -215,6 +256,7 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
     elapsedMs: Date.now() - started,
     cached,
     buildings,
+    surface,
   };
 }
 
@@ -239,6 +281,43 @@ function footprintArea(ring: number[][]): number {
     sum += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
   }
   return Math.abs(sum / 2);
+}
+
+/**
+ * Warns when the raster is too coarse to hold the detail being asked of it.
+ *
+ * A groove needs a couple of grid cells across it or it comes out ragged, and
+ * that is a resolution problem the user can actually fix, unlike most of what
+ * limits these models.
+ */
+function describeSurface(
+  surface: SurfaceStats | null, spec: ModelSpec, analysis: PrintAnalysis, roadCount: number,
+): void {
+  if (!surface) return;
+
+  if (spec.layers.roads) {
+    if (roadCount === 0) {
+      analysis.warnings.push({
+        level: 'warn', code: 'no-roads',
+        message: 'No roads of the selected importance are mapped here. ' +
+          'Try including more minor streets.',
+      });
+    } else if (surface.effectiveMinRoadMm > spec.surface.minRoadWidthMm + 1e-6) {
+      analysis.warnings.push({
+        level: 'warn', code: 'coarse-raster',
+        message: `The surface grid is ${surface.cellMm.toFixed(2)} mm per cell, so the narrowest ` +
+          `road that can be cut is ${surface.effectiveMinRoadMm.toFixed(2)} mm, not the ` +
+          `${spec.surface.minRoadWidthMm} mm asked for. Raise the mesh resolution for finer streets.`,
+      });
+    }
+  }
+
+  if (spec.layers.water && surface.waterCells === 0) {
+    analysis.warnings.push({
+      level: 'info', code: 'no-water',
+      message: 'No water found here, from either the elevation data or OpenStreetMap.',
+    });
+  }
 }
 
 /** Turns building stats into the warnings the UI shows. */

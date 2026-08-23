@@ -3,7 +3,7 @@
 Turn any patch of the world into a 3D-printable model. Pick an area on a map,
 see the solid in your browser, download a print-ready 3MF or STL.
 
-Terrain and buildings work today. Water, roads and base labels are designed for
+Terrain, water, roads and buildings all work today. Base labels are designed for
 but not yet implemented.
 
 **See [DESIGN.md](DESIGN.md) for the architecture, the decisions behind it, and
@@ -67,6 +67,11 @@ Short version — the long version, with the reasoning, is in [DESIGN.md](DESIGN
   filament.
 - **Most buildings have no height in OSM.** Only ~14% carry an explicit `height`
   even downtown, so the inference chain is core, not a nicety.
+- **Water and roads are carved into the heightfield**, not added as solids, so
+  the model stays one watertight mesh with no CSG.
+- **Overpass is free infrastructure.** One combined request per rebuild, snapped
+  to a grid, cached persistently, throttled, and cut off by a breaker after
+  repeated failures. See [DESIGN.md](DESIGN.md#5-staying-welcome-on-overpass).
 - **Google and Apple map data cannot be used.** OSM is ODbL, and a print is a
   Produced Work under it — sellable, with attribution.
 
@@ -75,7 +80,8 @@ Short version — the long version, with the reasoning, is in [DESIGN.md](DESIGN
 - The dev basemap uses `tile.openstreetmap.org`, whose usage policy rules it out
   for production. Swap in a keyed provider before shipping.
 - Overpass is a free public service: it rate-limits, and mirrors go down. A
-  building fetch failure degrades to terrain-only rather than losing the model.
+  feature fetch failure degrades to terrain-only rather than losing the model.
+  A production deployment should run its own instance rather than relying on it.
 - STL carries no units and merges all parts into one triangle soup. 3MF is the
   better default and the path to multi-material output.
 - Overlapping solids are left for the slicer to union. Fine for FDM.

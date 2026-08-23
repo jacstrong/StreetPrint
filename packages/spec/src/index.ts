@@ -45,6 +45,26 @@ export interface PrintSettings {
   thinBuildings: 'widen' | 'drop' | 'keep';
 }
 
+/** How the map layers are rendered into the printed surface. */
+export interface SurfaceSettings {
+  /** Treat everything at or below sea level as ocean. Coastlines are linear in
+   *  OSM, not polygons, so the elevation raster is the practical way to find
+   *  the sea. Inland water still comes from OSM polygons. */
+  seaFromElevation: boolean;
+  /** How far the water surface sits below its shoreline, in printed mm. */
+  waterDropMm: number;
+  /** Height of the shoreline-following ripples, in printed mm. 0 for flat water. */
+  waveAmplitudeMm: number;
+  /** Distance between ripple crests, in printed mm. */
+  waveSpacingMm: number;
+  /** Depth of a road groove, in printed mm. */
+  roadDepthMm: number;
+  /** Narrow roads widen to this so the groove survives the nozzle. */
+  minRoadWidthMm: number;
+  /** Highest road rank to include: 0 motorway only, 6 every mapped street. */
+  maxRoadRank: number;
+}
+
 export interface SourceSettings {
   elevation: string;
   buildings: string;
@@ -58,6 +78,7 @@ export interface ModelSpec {
   layers: LayerFlags;
   print: PrintSettings;
   sources: SourceSettings;
+  surface: SurfaceSettings;
   /** Free text engraved on the base rim once the label layer lands. */
   label?: string;
   /**
@@ -88,6 +109,15 @@ export const DEFAULT_SPEC: Omit<ModelSpec, 'bbox'> = {
     thinBuildings: 'widen',
   },
   sources: { elevation: 'terrarium', buildings: 'overpass' },
+  surface: {
+    seaFromElevation: true,
+    waterDropMm: 0.9,
+    waveAmplitudeMm: 0.22,
+    waveSpacingMm: 3,
+    roadDepthMm: 0.5,
+    minRoadWidthMm: 1,
+    maxRoadRank: 5,
+  },
   waterDepthM: null,
 };
 
@@ -99,6 +129,7 @@ export function makeSpec(bbox: BBox, overrides: Partial<ModelSpec> = {}): ModelS
     layers: { ...DEFAULT_SPEC.layers, ...overrides.layers },
     print: { ...DEFAULT_SPEC.print, ...overrides.print },
     sources: { ...DEFAULT_SPEC.sources, ...overrides.sources },
+    surface: { ...DEFAULT_SPEC.surface, ...overrides.surface },
   };
 }
 

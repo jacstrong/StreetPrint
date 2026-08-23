@@ -3,13 +3,41 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { Geometry } from './useModelBuilder.ts';
 
-/** Hypsometric ramp, low to high. Preview only -- it never reaches the print. */
+/**
+ * Preview palette. None of this reaches the print -- it exists so the model
+ * reads as a map on screen rather than as an undifferentiated green slab.
+ */
 const RAMP: Array<[number, string]> = [
-  [0.00, '#2f5d3a'], [0.18, '#4e7c42'], [0.38, '#8a9a54'],
+  [0.00, '#3f6b43'], [0.18, '#54804a'], [0.38, '#8a9a54'],
   [0.58, '#b39566'], [0.78, '#8d7361'], [0.92, '#9a9a9a'], [1.00, '#ffffff'],
 ];
 
+/** Matches the LAND / WATER / ROAD / SIDE constants from core. */
+const CLASS_LAND = 0, CLASS_WATER = 1, CLASS_ROAD = 2;
+
+const WATER_SHALLOW = new THREE.Color('#3b7ea8');
+const WATER_DEEP = new THREE.Color('#1d4f72');
+const ROAD_COLOUR = new THREE.Color('#4a4a4f');
+const SIDE_COLOUR = new THREE.Color('#6b6257');
+
 const STOPS = RAMP.map(([t, hex]) => ({ t, c: new THREE.Color(hex) }));
+
+/**
+ * Lowest land vertex, which is where the hypsometric ramp should start.
+ *
+ * Without this a coastal model spends most of its colour range on water and the
+ * terrain comes out uniformly pale.
+ */
+function landBase(part: { positions: Float32Array; classes?: Uint8Array }, fallback: number): number {
+  if (!part.classes) return fallback;
+  let lowest = Infinity;
+  for (let i = 0, v = 0; i < part.positions.length; i += 3, v++) {
+    if (part.classes[v] === CLASS_LAND && part.positions[i + 2] < lowest) {
+      lowest = part.positions[i + 2];
+    }
+  }
+  return Number.isFinite(lowest) ? lowest : fallback;
+}
 
 function rampColour(t: number, out: THREE.Color): THREE.Color {
   const u = Math.max(0, Math.min(1, t));
@@ -126,8 +154,28 @@ export function Preview({ geometry, wireframe }: Props) {
         const colours = new Float32Array(part.positions.length);
         const scratch = new THREE.Color();
         const span = overall.max.z - overall.min.z || 1;
-        for (let i = 0; i < part.positions.length; i += 3) {
-          rampColour((part.positions[i + 2] - overall.min.z) / span, scratch);
+
+        // Land keeps the hypsometric ramp against the model's own range; water
+        // and roads are shaded against the *land* floor, so a deep bay does not
+        // drag every hillside to the top of the ramp.
+        const landFloor = landBase(part, overall.min.z);
+        const landSpan = Math.max(1e-6, overall.max.z - landFloor);
+
+        for (let i = 0, v = 0; i < part.positions.length; i += 3, v++) {
+          const z = part.positions[i + 2];
+          const cls = part.classes?.[v] ?? CLASS_LAND;
+
+          if (cls === CLASS_WATER) {
+            // Darker the further the surface sits below the shoreline.
+            const depth = Math.min(1, Math.max(0, (landFloor - z) / Math.max(0.4, landSpan * 0.06)));
+            scratch.copy(WATER_SHALLOW).lerp(WATER_DEEP, depth);
+          } else if (cls === CLASS_ROAD) {
+            scratch.copy(ROAD_COLOUR);
+          } else if (cls === CLASS_LAND) {
+            rampColour((z - landFloor) / landSpan, scratch);
+          } else {
+            scratch.copy(SIDE_COLOUR);
+          }
           colours[i] = scratch.r; colours[i + 1] = scratch.g; colours[i + 2] = scratch.b;
         }
         geo.setAttribute('color', new THREE.BufferAttribute(colours, 3));
