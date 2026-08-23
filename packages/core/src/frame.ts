@@ -54,6 +54,13 @@ export function lonLatToMm(f: ModelFrame, lon: number, lat: number): [number, nu
   return [x, y];
 }
 
+/** Inverse of lonLatToMm, for reading ground height back under clipped geometry. */
+export function mmToLonLat(f: ModelFrame, x: number, y: number): [number, number] {
+  const lon = f.centerLon + x / (metersPerDegreeLon(f.centerLat) * f.mmPerMeter);
+  const lat = f.centerLat + y / (metersPerDegreeLat(f.centerLat) * f.mmPerMeter);
+  return [lon, lat];
+}
+
 /** Real-world elevation in metres to model Z in millimetres. */
 export function elevToMm(f: ModelFrame, elevM: number): number {
   return f.baseThicknessMm + (elevM - f.minElevM) * f.mmPerMeter * f.zExaggeration;

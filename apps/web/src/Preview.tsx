@@ -27,6 +27,9 @@ interface Props {
   wireframe: boolean;
 }
 
+/** Buildings read better as one flat mass than tinted by the terrain ramp. */
+const BUILDING_COLOUR = 0xd8d3c8;
+
 export function Preview({ geometry, wireframe }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const stateRef = useRef<{
@@ -34,7 +37,7 @@ export function Preview({ geometry, wireframe }: Props) {
     scene: THREE.Scene;
     camera: THREE.PerspectiveCamera;
     controls: OrbitControls;
-    mesh: THREE.Mesh | null;
+    meshes: THREE.Mesh[];
   } | null>(null);
 
   useEffect(() => {
@@ -80,7 +83,7 @@ export function Preview({ geometry, wireframe }: Props) {
     });
     observer.observe(host);
 
-    stateRef.current = { renderer, scene, camera, controls, mesh: null };
+    stateRef.current = { renderer, scene, camera, controls, meshes: [] };
 
     return () => {
       cancelAnimationFrame(frame);
@@ -96,40 +99,56 @@ export function Preview({ geometry, wireframe }: Props) {
     const s = stateRef.current;
     if (!s || !geometry) return;
 
-    if (s.mesh) {
-      s.scene.remove(s.mesh);
-      s.mesh.geometry.dispose();
-      (s.mesh.material as THREE.Material).dispose();
+    for (const mesh of s.meshes) {
+      s.scene.remove(mesh);
+      mesh.geometry.dispose();
+      (mesh.material as THREE.Material).dispose();
     }
+    s.meshes = [];
 
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(geometry.positions, 3));
-    geo.setIndex(new THREE.BufferAttribute(geometry.indices, 1));
-    geo.computeVertexNormals();
-    geo.computeBoundingBox();
+    // One shared vertical range across every part, so buildings and terrain are
+    // shaded against the same scale rather than each normalising to itself.
+    const overall = new THREE.Box3();
+    const built = geometry.map((part) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(part.positions, 3));
+      geo.setIndex(new THREE.BufferAttribute(part.indices, 1));
+      geo.computeVertexNormals();
+      geo.computeBoundingBox();
+      overall.union(geo.boundingBox!);
+      return { part, geo };
+    });
+    if (built.length === 0) return;
 
-    const bb = geo.boundingBox!;
-    const colours = new Float32Array(geometry.positions.length);
-    const scratch = new THREE.Color();
-    const span = bb.max.z - bb.min.z || 1;
-    for (let i = 0; i < geometry.positions.length; i += 3) {
-      rampColour((geometry.positions[i + 2] - bb.min.z) / span, scratch);
-      colours[i] = scratch.r; colours[i + 1] = scratch.g; colours[i + 2] = scratch.b;
+    for (const { part, geo } of built) {
+      let material: THREE.MeshStandardMaterial;
+      if (part.name === 'terrain') {
+        const colours = new Float32Array(part.positions.length);
+        const scratch = new THREE.Color();
+        const span = overall.max.z - overall.min.z || 1;
+        for (let i = 0; i < part.positions.length; i += 3) {
+          rampColour((part.positions[i + 2] - overall.min.z) / span, scratch);
+          colours[i] = scratch.r; colours[i + 1] = scratch.g; colours[i + 2] = scratch.b;
+        }
+        geo.setAttribute('color', new THREE.BufferAttribute(colours, 3));
+        material = new THREE.MeshStandardMaterial({
+          vertexColors: true, roughness: 0.92, metalness: 0.02, wireframe,
+        });
+      } else {
+        material = new THREE.MeshStandardMaterial({
+          color: BUILDING_COLOUR, roughness: 0.75, metalness: 0.03, wireframe,
+        });
+      }
+      const mesh = new THREE.Mesh(geo, material);
+      s.scene.add(mesh);
+      s.meshes.push(mesh);
     }
-    geo.setAttribute('color', new THREE.BufferAttribute(colours, 3));
-
-    const mesh = new THREE.Mesh(
-      geo,
-      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, metalness: 0.02, wireframe }),
-    );
-    s.scene.add(mesh);
-    s.mesh = mesh;
 
     // Frame the model without fighting the user's current orbit angle.
     const size = new THREE.Vector3();
-    bb.getSize(size);
+    overall.getSize(size);
     const radius = size.length() / 2;
-    const distance = radius / Math.sin((s.camera.fov * Math.PI) / 360) * 1.15;
+    const distance = (radius / Math.sin((s.camera.fov * Math.PI) / 360)) * 1.15;
     const direction = s.camera.position.clone().sub(s.controls.target).normalize();
     s.controls.target.set(0, 0, size.z / 2);
     s.camera.position.copy(s.controls.target).addScaledVector(direction, distance);
@@ -139,8 +158,9 @@ export function Preview({ geometry, wireframe }: Props) {
   }, [geometry]);
 
   useEffect(() => {
-    const mesh = stateRef.current?.mesh;
-    if (mesh) (mesh.material as THREE.MeshStandardMaterial).wireframe = wireframe;
+    for (const mesh of stateRef.current?.meshes ?? []) {
+      (mesh.material as THREE.MeshStandardMaterial).wireframe = wireframe;
+    }
   }, [wireframe]);
 
   return <div ref={hostRef} className="preview" />;

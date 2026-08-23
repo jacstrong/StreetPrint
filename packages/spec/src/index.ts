@@ -35,6 +35,14 @@ export interface PrintSettings {
   nozzleMm: number;
   /** Perimeters at minimum; wall must be >= nozzleMm * this to print. */
   minPerimeters: number;
+  /**
+   * Extra multiplier on building heights, applied on top of zExaggeration.
+   * Terrain often wants exaggerating while buildings do not, so this dials
+   * them back independently.
+   */
+  buildingHeightScale: number;
+  /** What to do with footprints too narrow to print at the chosen scale. */
+  thinBuildings: 'widen' | 'drop' | 'keep';
 }
 
 export interface SourceSettings {
@@ -52,6 +60,18 @@ export interface ModelSpec {
   sources: SourceSettings;
   /** Free text engraved on the base rim once the label layer lands. */
   label?: string;
+  /**
+   * Caps how deep water is allowed to go, in metres below zero. null leaves the
+   * source bathymetry alone.
+   *
+   * Global terrain tiles carry ocean depth from very coarse datasets -- the
+   * Hudson beside Manhattan comes through as 169 m deep when it is nearer 20 --
+   * and one deep cell drags the whole model's vertical range down, thickening
+   * the base and flattening the land. Left off by default because plenty of
+   * genuine land sits below sea level (Death Valley at -86 m), and clamping
+   * would quietly erase it.
+   */
+  waterDepthM?: number | null;
 }
 
 export const DEFAULT_SPEC: Omit<ModelSpec, 'bbox'> = {
@@ -64,8 +84,11 @@ export const DEFAULT_SPEC: Omit<ModelSpec, 'bbox'> = {
     zExaggeration: 1.5,
     nozzleMm: 0.4,
     minPerimeters: 2,
+    buildingHeightScale: 1,
+    thinBuildings: 'widen',
   },
   sources: { elevation: 'terrarium', buildings: 'overpass' },
+  waterDepthM: null,
 };
 
 export function makeSpec(bbox: BBox, overrides: Partial<ModelSpec> = {}): ModelSpec {

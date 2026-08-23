@@ -5,35 +5,49 @@ import { MapPicker, bboxFromCentre } from './MapPicker.tsx';
 import { Preview } from './Preview.tsx';
 import { useModelBuilder } from './useModelBuilder.ts';
 
-const PRESETS: Array<{ name: string; centre: [number, number]; km: number; zExaggeration: number }> = [
-  { name: 'Mount Rainier',    centre: [-121.7603, 46.8523], km: 14, zExaggeration: 1 },
-  { name: 'Grand Canyon',     centre: [-112.1129, 36.0900], km: 15, zExaggeration: 1 },
-  { name: 'Downtown Seattle', centre: [-122.3350, 47.6060], km: 2,  zExaggeration: 2.5 },
-  { name: 'Manhattan',        centre: [ -73.9712, 40.7580], km: 6,  zExaggeration: 3 },
-  { name: 'Rio de Janeiro',   centre: [ -43.2100, -22.9500], km: 12, zExaggeration: 1.2 },
-  { name: 'Matterhorn',       centre: [   7.6586, 45.9763], km: 8,  zExaggeration: 1 },
+interface Preset {
+  name: string;
+  centre: [number, number];
+  km: number;
+  zExaggeration: number;
+  buildings: boolean;
+}
+
+const PRESETS: Preset[] = [
+  { name: 'Downtown Seattle', centre: [-122.3340, 47.6062], km: 1.6, zExaggeration: 2,   buildings: true },
+  { name: 'Lower Manhattan',  centre: [ -74.0095, 40.7090], km: 1.6, zExaggeration: 2,   buildings: true },
+  { name: 'Chicago Loop',     centre: [ -87.6300, 41.8820], km: 1.8, zExaggeration: 2,   buildings: true },
+  { name: 'Paris (Louvre)',   centre: [   2.3364, 48.8600], km: 1.6, zExaggeration: 2,   buildings: true },
+  { name: 'Mount Rainier',    centre: [-121.7603, 46.8523], km: 14,  zExaggeration: 1,   buildings: false },
+  { name: 'Grand Canyon',     centre: [-112.1129, 36.0900], km: 15,  zExaggeration: 1,   buildings: false },
+  { name: 'Matterhorn',       centre: [   7.6586, 45.9763], km: 8,   zExaggeration: 1,   buildings: false },
 ];
 
 export function App() {
   const restored = useMemo(() => specFromHash(location.hash), []);
 
   const [centre, setCentre] = useState<[number, number]>(() => {
-    if (!restored) return [-121.7603, 46.8523];
+    if (!restored) return [-122.3340, 47.6062];
     return [
       (restored.bbox.east + restored.bbox.west) / 2,
       (restored.bbox.north + restored.bbox.south) / 2,
     ];
   });
-  const [widthKm, setWidthKm] = useState(14);
-  const [heightKm, setHeightKm] = useState(14);
+  const [widthKm, setWidthKm] = useState(1.6);
+  const [heightKm, setHeightKm] = useState(1.6);
+  const [layers, setLayers] = useState(restored?.layers ?? { ...DEFAULT_SPEC.layers, buildings: true });
   const [print, setPrint] = useState(restored?.print ?? DEFAULT_SPEC.print);
   const [resolution, setResolution] = useState(restored?.resolution ?? 192);
-  const [label, setLabel] = useState(restored?.label ?? 'Mount Rainier');
+  const [label, setLabel] = useState(restored?.label ?? 'Downtown Seattle');
   const [wireframe, setWireframe] = useState(false);
+  const [interacting, setInteracting] = useState(false);
+  const [waterDepthM, setWaterDepthM] = useState<number | null>(restored?.waterDepthM ?? null);
 
   const spec: ModelSpec = useMemo(
-    () => makeSpec(bboxFromCentre(centre[0], centre[1], widthKm, heightKm), { print, resolution, label }),
-    [centre, widthKm, heightKm, print, resolution, label],
+    () => makeSpec(bboxFromCentre(centre[0], centre[1], widthKm, heightKm), {
+      print, resolution, label, layers, waterDepthM,
+    }),
+    [centre, widthKm, heightKm, print, resolution, label, layers, waterDepthM],
   );
 
   // Every model is a permalink -- the same spec will drive server-side rendering.
@@ -41,14 +55,17 @@ export function App() {
     history.replaceState(null, '', `#${specToHash(spec)}`);
   }, [spec]);
 
-  const { busy, progress, geometry, summary, error, download } = useModelBuilder(spec);
-  const printable = summary ? isPrintable(summary.report) : false;
+  const { busy, pending, progress, geometry, summary, error, download } =
+    useModelBuilder(spec, { interacting });
+  const printable = summary ? summary.reports.every((r) => isPrintable(r.report)) : false;
+  const broken = summary?.reports.filter((r) => !isPrintable(r.report)) ?? [];
 
-  const applyPreset = (p: typeof PRESETS[number]) => {
+  const applyPreset = (p: Preset) => {
     setCentre(p.centre);
     setWidthKm(p.km);
     setHeightKm(p.km);
     setLabel(p.name);
+    setLayers((l) => ({ ...l, buildings: p.buildings }));
     setPrint((s) => ({ ...s, zExaggeration: p.zExaggeration }));
   };
 
@@ -65,16 +82,22 @@ export function App() {
 
       <main className="layout">
         <section className="pane">
-          <MapPicker centre={centre} widthKm={widthKm} heightKm={heightKm} onCentreChange={setCentre} />
+          <MapPicker
+            centre={centre}
+            widthKm={widthKm}
+            heightKm={heightKm}
+            onCentreChange={setCentre}
+            onInteractingChange={setInteracting}
+          />
         </section>
 
         <section className="pane">
           <Preview geometry={geometry} wireframe={wireframe} />
-          {busy && (
+          {(busy || pending) && (
             <div className="overlay">
-              <div className="spinner" />
-              <span>{progress?.message ?? 'Working'}</span>
-              {progress && progress.fraction >= 0 && (
+              <div className={busy ? 'spinner' : 'spinner idle'} />
+              <span>{busy ? (progress?.message ?? 'Working') : 'Waiting for you to settle'}</span>
+              {busy && progress && progress.fraction >= 0 && (
                 <div className="bar"><div style={{ width: `${progress.fraction * 100}%` }} /></div>
               )}
             </div>
@@ -118,6 +141,37 @@ export function App() {
           </Field>
 
           <label className="check">
+            <input type="checkbox" checked={waterDepthM !== null}
+              onChange={(e) => setWaterDepthM(e.target.checked ? 8 : null)} />
+            Limit water depth to 8 m
+          </label>
+
+          <hr />
+
+          <label className="check strong">
+            <input type="checkbox" checked={layers.buildings}
+              onChange={(e) => setLayers({ ...layers, buildings: e.target.checked })} />
+            Buildings from OpenStreetMap
+          </label>
+
+          {layers.buildings && (
+            <>
+              <Field label="Building height" value={`${print.buildingHeightScale.toFixed(2)}x`}>
+                <input type="range" min={0.25} max={3} step={0.05} value={print.buildingHeightScale}
+                  onChange={(e) => setPrint({ ...print, buildingHeightScale: +e.target.value })} />
+              </Field>
+              <Field label="Too-narrow footprints" value="">
+                <select value={print.thinBuildings}
+                  onChange={(e) => setPrint({ ...print, thinBuildings: e.target.value as typeof print.thinBuildings })}>
+                  <option value="widen">Thicken to printable width</option>
+                  <option value="drop">Leave them out</option>
+                  <option value="keep">Keep as-is (may not print)</option>
+                </select>
+              </Field>
+            </>
+          )}
+
+          <label className="check">
             <input type="checkbox" checked={wireframe} onChange={(e) => setWireframe(e.target.checked)} />
             Show wireframe
           </label>
@@ -132,16 +186,29 @@ export function App() {
                 <Stat k="Elevation" v={`${summary.frame.minElevM.toFixed(0)} to ${summary.frame.maxElevM.toFixed(0)} m`} />
                 <Stat k="Sampling" v={`${summary.gridResolutionM.toFixed(1)} m per sample`} />
                 <Stat k="Min feature" v={`${summary.analysis.minFeatureM.toFixed(1)} m`} />
-                <Stat k="Triangles" v={summary.report.triangles.toLocaleString()} />
+                <Stat k="Triangles" v={summary.reports.reduce((n, r) => n + r.report.triangles, 0).toLocaleString()} />
                 <Stat k="Material" v={`~${summary.analysis.massTypicalG.toFixed(0)} g PLA`} />
-                <Stat k="Build time" v={`${summary.elapsedMs} ms`} />
+                <Stat k="Build time" v={`${summary.elapsedMs} ms${summary.cached ? ' (cached)' : ''}`} />
               </dl>
 
               <div className={`verdict ${printable ? 'ok' : 'bad'}`}>
                 {printable
-                  ? 'Mesh is watertight, manifold and correctly oriented'
-                  : `Mesh problem: ${summary.report.boundaryEdges} boundary, ${summary.report.nonManifoldEdges} non-manifold edges`}
+                  ? `${summary.reports.length === 1 ? 'Mesh is' : 'All parts are'} watertight, manifold and correctly oriented`
+                  : broken.map((r) =>
+                      `${r.name}: ${r.report.boundaryEdges} boundary, ${r.report.nonManifoldEdges} non-manifold edges`,
+                    ).join(' | ')}
               </div>
+
+              {summary.buildings && (
+                <dl className="stats">
+                  <Stat k="Buildings" v={`${summary.buildings.placed.toLocaleString()} of ${summary.buildings.input.toLocaleString()}`} />
+                  <Stat k="Tallest" v={`${summary.buildings.tallestM.toFixed(0)} m`} />
+                  <Stat k="Narrowest" v={`${summary.buildings.narrowestM.toFixed(1)} m`} />
+                  <Stat k="Heights known" v={
+                    `${Math.round(((summary.buildings.byHeightSource.tag + summary.buildings.byHeightSource.levels) /
+                      Math.max(1, summary.buildings.placed)) * 100)}%`} />
+                </dl>
+              )}
 
               {summary.repairedSamples > 0 && (
                 <div className="note">

@@ -1,6 +1,7 @@
 import type { PrintSettings } from '@street-print/spec';
 import { MeshBuilder, type TriMesh } from './mesh.ts';
 import { elevToMm, makeFrame, type ModelFrame } from './frame.ts';
+import { latToMercY } from './geo.ts';
 
 /** Minimal shape terrain needs; ElevationGrid from @street-print/sources satisfies it. */
 export interface HeightGrid {
@@ -88,4 +89,32 @@ export function buildTerrainSolid(grid: HeightGrid, print: PrintSettings): Terra
   }
 
   return { mesh: mb.build(), frame };
+}
+
+/**
+ * Elevation in metres at an arbitrary coordinate inside the grid.
+ *
+ * Rows are spaced evenly in Web Mercator Y, not in latitude -- that is how the
+ * tiles were sampled -- so the row index has to be found through the Mercator
+ * projection rather than by interpolating latitude directly. Columns are linear
+ * in longitude, which Mercator does preserve.
+ */
+export function sampleGridElevation(grid: HeightGrid, lon: number, lat: number): number {
+  const { west, east, north, south } = grid.bbox;
+  const yTop = latToMercY(north);
+  const yBottom = latToMercY(south);
+
+  const fx = ((lon - west) / (east - west)) * (grid.width - 1);
+  const fy = ((latToMercY(lat) - yTop) / (yBottom - yTop)) * (grid.height - 1);
+
+  const cx = Math.max(0, Math.min(grid.width - 1.001, fx));
+  const cy = Math.max(0, Math.min(grid.height - 1.001, fy));
+  const x0 = Math.floor(cx), y0 = Math.floor(cy);
+  const tx = cx - x0, ty = cy - y0;
+
+  const a = grid.data[y0 * grid.width + x0];
+  const b = grid.data[y0 * grid.width + x0 + 1];
+  const c = grid.data[(y0 + 1) * grid.width + x0];
+  const d = grid.data[(y0 + 1) * grid.width + x0 + 1];
+  return a * (1 - tx) * (1 - ty) + b * tx * (1 - ty) + c * (1 - tx) * ty + d * tx * ty;
 }

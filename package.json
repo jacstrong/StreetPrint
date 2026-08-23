@@ -7,7 +7,8 @@
     "build": "pnpm --filter @street-print/web build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "tsx --test packages/core/src/*.test.ts packages/sources/src/*.test.ts",
-    "demo": "tsx scripts/demo.ts"
+    "demo": "tsx scripts/demo.ts",
+    "buildings": "tsx scripts/buildings.ts"
   },
   "devDependencies": {
     "@street-print/core": "workspace:*",
@@ -15,6 +16,8 @@
     "@street-print/sources": "workspace:*",
     "@street-print/spec": "workspace:*",
     "@types/node": "^26.2.0",
+    "earcut": "^3.2.3",
+    "polygon-clipping": "^0.15.7",
     "tsx": "^4.20.3",
     "typescript": "^5.9.2"
   }

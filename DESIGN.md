@@ -1,0 +1,324 @@
+# street-print — design notes
+
+The durable record of *why* this project is shaped the way it is. README covers
+how to run it; this covers the decisions, the constraints, and the things that
+cost real time to discover.
+
+---
+
+## 1. What it is, and what it is for
+
+Pick an area on a map, get a 3D-printable model of that place: terrain plus
+buildings as they actually exist.
+
+The stated intent is that this could eventually be **sold** — people buying a
+model or a print of somewhere they care about. Nothing is monetised yet, but
+that intent is why the code is a monorepo with a serialisable job description
+rather than one script: the same code must serve a free browser preview today
+and a paid server-side render later without a rewrite.
+
+---
+
+## 2. Licensing — read this before changing data sources
+
+**Google and Apple map data cannot be used.** Google's Photorealistic 3D Tiles
+terms forbid persisting the mesh or creating derivative products from it, and
+Apple exposes no 3D geometry API at all. Scraping either is a non-starter for
+anything sold, and it is not a grey area.
+
+**OpenStreetMap is the answer, and it is a good one.** OSM data is ODbL. Under
+ODbL a printed object or an exported mesh is a **Produced Work**, not a
+derivative database — so it can be sold. Share-alike applies to derivative
+*databases*, not produced works. Attribution is required, and is embedded in the
+3MF metadata by `exportModel`.
+
+So the goal is to match the *look* of a map using openly licensed data, never to
+copy either product's geometry.
+
+| Layer | Source | Licence | Notes |
+|---|---|---|---|
+| Elevation | Mapzen/Tilezen Terrarium tiles on AWS Open Data | Public domain / permissive per source | Global, no API key, **CORS-enabled** |
+| Buildings | OpenStreetMap via Overpass | ODbL | Excellent in cities, patchy in rural areas |
+
+The CORS property of the elevation tiles is load-bearing: it is the single reason
+v1 needs no backend at all.
+
+**The dev basemap is a known blocker for launch.** `tile.openstreetmap.org` is
+used in `MapPicker.tsx`, and its usage policy rules it out for a product. Swap in
+a keyed provider (MapTiler, Stadia, Protomaps) before shipping — it is a one-line
+style change, but it must happen.
+
+---
+
+## 3. Architecture
+
+The load-bearing idea: **a `ModelSpec` is a small serialisable object, and
+everything else is a pure function of it.**
+
+```
+ModelSpec ──> buildModel() ──> parts[] ──> exportModel() ──> 3MF / STL
+                   ▲
+     the same code path runs in a browser worker (preview)
+     and in Node (server render, order fulfilment, batch)
+```
+
+`buildModel` runs unchanged in Node today — `scripts/demo.ts` and
+`scripts/buildings.ts` call it directly. The spec round-trips through the URL
+hash, so every model is already a permalink. A future paid high-resolution
+render is an HTTP wrapper plus a job queue, not new geometry code.
+
+### Packages and dependency direction
+
+```
+spec  ←  core  ←  sources  ←  pipeline  ←  web
+```
+
+| Package | Responsibility | May not contain |
+|---|---|---|
+| `spec` | `ModelSpec`, defaults, URL round-tripping | any logic |
+| `core` | Pure geometry and maths | DOM, Node APIs, network |
+| `sources` | Data adapters behind `ElevationSource` / `BuildingSource` | geometry |
+| `pipeline` | Wires spec + sources + core; the only entry point callers need | UI concerns |
+| `web` | Vite + React UI, runs the pipeline in a worker | anything reusable |
+
+Resist collapsing these for convenience. The whole commercial roadmap depends on
+`core`, `sources` and `pipeline` running outside a browser.
+
+### Two types worth understanding
+
+**`ModelFrame`** (`core/src/frame.ts`) is the single geography→millimetre
+mapping. Terrain constructs it; buildings consume the same instance, and water,
+roads and labels will too. One place decides where things go, so layers cannot
+drift out of register. `lonLatToMm` / `mmToLonLat` are inverses and are tested
+as such.
+
+**`validateMesh`** (`core/src/validate.ts`) checks watertightness, manifoldness,
+winding consistency and normal orientation on every build. Slicers paper over
+these problems *silently* — you get something subtly wrong rather than a
+failure — so this check is the product's core guarantee, and its verdict is shown
+in the UI. It has negative tests (deleted triangle, flipped winding, inverted
+normals, tripled face) precisely so a validator that always says "fine" cannot
+pass.
+
+---
+
+## 4. Geometry
+
+### Terrain
+
+Heightfield → closed solid, **watertight by construction rather than by repair**:
+a full W×H top grid, a skirt hung from the top's own perimeter vertices, and a
+base fan beneath them. Every wall vertex is shared with the surface or the base,
+so no seam can open.
+
+### Buildings
+
+Footprint → extruded solid, one per piece: top cap (earcut), bottom cap
+(reversed), and one wall strip per ring. Outer rings are wound counter-clockwise
+and holes clockwise so the solid interior is always on the left, which lets a
+single wall formula serve both.
+
+Buildings are **sunk into the terrain, not boolean-subtracted from it**: bottom
+goes below the lowest ground under the footprint, top clears the highest. Slicers
+union overlapping solids anyway, so this produces a correct print with no CSG,
+and keeps buildings as a separate 3MF object — which is the path to
+multi-material output.
+
+Heights come from a fallback chain, and every building records which rung it
+landed on so the UI can be honest:
+
+1. `height` tag — parsed for `m`, `ft` and `'` units
+2. `building:levels` × a per-type storey height (+ `roof:levels` × 0.6)
+3. a per-type default storey count — marked `inferred`
+
+Measured coverage in a dense downtown: **~14% tagged height, ~70% levels, ~27%
+nothing at all.** Suburbs are far worse. Height inference is not a nicety.
+
+---
+
+## 5. Things that cost real time
+
+Each of these is a trap that looks like it works until it doesn't.
+
+### Web Mercator lies about distance
+A bbox that looks square on screen is not square on the ground; the error is
+1/cos(latitude) — about 48% at Seattle. Ground extent is computed on the
+ellipsoid and the model's aspect follows the ground, not the screen. Also: the
+elevation grid's rows are spaced evenly in **Mercator Y**, not in latitude, so
+`sampleGridElevation` inverts through the projection rather than interpolating
+latitude directly.
+
+### Terrain tiles contain garbage
+One z15 tile over Seattle carries 54 samples between −16 km and −23 km in a wedge
+at its corner, and neighbouring tiles scatter −200 m to −1000 m values into water
+that is really 3 m deep. **One bad sample blows out the model's whole vertical
+range** — the first end-to-end run produced a "3.6 metre tall" Seattle.
+
+`sources/src/clean.ts` repairs this in three tiers. The one that matters is the
+third: **terrain is continuous**, so any sample sitting many local gradient steps
+outside its own neighbourhood is not terrain. That test adapts to scale by
+itself, working at 3 m/sample downtown and 60 m/sample on a mountain with no
+tuning. Percentile thresholds were tried first and are the wrong tool — the real
+data and the garbage overlap in range, they differ in *local coherence*.
+
+### Do not fan a rectangle's base from a corner
+Every triangle along the two edges adjacent to that corner is collinear, so you
+get zero-area faces. Fan from a centre vertex instead.
+
+### Sutherland–Hodgman cannot clip a concave polygon correctly
+It cannot represent a result with multiple disjoint pieces, so it bridges them
+with a zero-width sliver along the clip boundary. earcut then collapses that
+sliver and the walls have nothing to meet — 4 of 546 Seattle buildings came out
+leaking, all of them at the model edge. Replaced with `polygon-clipping`
+(Martinez), which returns the pieces properly with holes intact; each piece
+becomes its own solid. **Do not reintroduce SH for the boundary trim.**
+
+### `2 × area / perimeter` is not the width of a polygon
+It is right for long thin shapes and wrong by 2× for compact ones — it reports
+w/2 for a square of side w. That flagged half of lower Manhattan as unprintable
+and thickened buildings that were already fine. Replaced with rotating calipers
+over the convex hull (`minimumWidth`), which is exact for convex footprints.
+Seattle's widened count went 92 → 39, Manhattan's 475 → 216.
+
+### `validateMesh` was the per-rebuild bottleneck
+The obvious `Map` keyed on `a * 2**32 + b` costs ~850 ms on an 800k-triangle mesh
+because every key is a boxed double. Rewritten as an open-addressed hash table on
+typed arrays that derives edge endpoints from the index buffer instead of storing
+them: **857 ms → 225 ms**, and no allocation per edge.
+
+### MapLibre consumes the style object you hand it
+Passing the same style constant to a second `Map` leaves it with no layers and no
+tiles — and React StrictMode guarantees a second construction in development.
+Build the style fresh per instance (`makeStyle()`).
+
+### A hidden tab throttles requestAnimationFrame to zero
+MapLibre only paints via rAF, so in an automated/background browser the map stays
+black however healthy it is — tiles download fine, style loads, transform is
+correct, nothing renders. This is **not** an app bug; verify with
+`document.visibilityState` before chasing it. `map.triggerRepaint()` forces a
+frame for screenshots.
+
+### Overpass is a free service and behaves like one
+- **A User-Agent containing a URL gets HTTP 406** from `overpass-api.de` (a
+  mod_security rule). `street-print/0.1` works; `street-print/0.1 (+https://...)`
+  does not. Browsers ignore attempts to set this header, so it only affects Node.
+- Mirror availability genuinely fluctuates — during development kumi returned 500
+  for every request while the main instance was healthy, and at other times the
+  main instance reports "too busy" while mirrors answer. The client walks the
+  whole list and then retries the list.
+- Rate limiting is real and easy to trigger. **A layer failing must not cost the
+  user their terrain**: `buildModel` catches building-fetch failures, degrades to
+  terrain-only, and surfaces an error-level warning.
+- **Do not hammer it during development.** Repeated test runs earned a
+  connection-level block from `overpass-api.de` (DNS resolves, TCP refuses)
+  that outlasted several minutes of backoff. Cache responses to disk while
+  iterating on geometry rather than re-fetching, and put real pauses between
+  runs. Errors report every endpoint's status separately so an outage is not
+  mistaken for a rate limit.
+
+### earcut fails silently on self-intersecting input
+OSM does contain self-intersecting outlines. `deviation()` compares triangulated
+area against polygon area and catches it for free; those footprints are skipped
+and counted.
+
+### Coarse ocean bathymetry wrecks coastal models
+The Hudson beside Manhattan comes through as 169 m deep when it is nearer 20.
+That stretched the model to 41.8 mm tall and 348 g of filament; capping water
+depth at 8 m gives 11.6 mm and 53 g — a 6.5× reduction.
+
+This is **opt-in and off by default on purpose**: plenty of genuine land sits
+below sea level (Death Valley at −86 m, the Dead Sea shore lower still), and
+clamping by default would quietly erase it. Instead the pipeline warns when the
+minimum is below −30 m and points at the toggle. Do not make this a default until
+the water layer can distinguish water from low land.
+
+---
+
+## 6. Performance
+
+Measured on a 40 km area at 640 samples (801k triangles), after the validator
+rewrite:
+
+| Stage | Cost | Notes |
+|---|---|---|
+| Elevation fetch | ~300 ms warm, ~2.9 s cold | Network-bound |
+| Terrain mesh | ~30 ms | Never the problem |
+| Validate | ~225 ms | Was 857 ms before the typed-array rewrite |
+| 3MF export | ~1.6 s | Download-time only, acceptable |
+
+Three things keep the UI responsive:
+
+1. **Elevation grids are cached** in the worker, keyed on bbox + resolution +
+   source. Print size, exaggeration, base thickness and nozzle do not affect the
+   raster — and those are exactly the sliders people drag. A hit turns a ~300 ms
+   rebuild into ~40 ms.
+2. **Nothing is scheduled while the map is being dragged or zoomed.** The build
+   starts on `moveend`, not on intermediate frames.
+3. **The debounce tracks how long the last build actually took**, clamped to
+   250–1500 ms. Small areas stay snappy; a slow area earns a proportionally
+   longer wait so dragging a slider does not queue a dozen expensive builds.
+
+---
+
+## 7. Print scale governs what is possible
+
+At 150 mm covering 2 km the scale is ~1:13,000, so 1 m of ground is 0.075 mm:
+
+| Feature | Printed size | Verdict on a 0.4 mm nozzle |
+|---|---|---|
+| City block, 80 m | 6 mm | fine |
+| 10-storey building, 30 m tall | 2.3 mm | reads well |
+| Office tower footprint, 30 m | 2.3 mm | fine |
+| Suburban house, 8×12 m | 0.6 × 0.9 mm | thinner than two perimeters |
+| Residential street, 6 m | 0.45 mm | the gap disappears |
+
+`analysePrint` computes the smallest resolvable real-world feature and warns
+before filament is wasted. **Dense urban cores and landscapes work; suburbs do
+not.** Steer users rather than silently producing mush.
+
+Footprints narrower than the minimum wall are thickened toward it by default
+(capped at 3×, and dropped if still unprintable). At these scales merging
+neighbouring buildings into block masses is the *correct* visual outcome — that
+is what a coarser scale means — and the slicer unions them.
+
+Note that `zExaggeration` applies to buildings as well as terrain, with
+`buildingHeightScale` as an independent dial: cities often want exaggerated
+terrain but true-scale buildings, or skyscrapers become absurd.
+
+---
+
+## 8. Testing
+
+27 tests, run with `pnpm test`. The valuable ones are not the happy paths:
+
+- **Validator negative tests** — deleted triangle, flipped winding, inverted
+  normals, tripled face. Without these a broken validator passes silently.
+- **Despike tests** — must remove Terrarium-style deep spikes *and* preserve a
+  genuine summit and a steep continuous bathymetric shelf.
+- **Building tests** — a concave footprint straddling the model edge, which is
+  the exact case Sutherland–Hodgman got wrong.
+- **`minimumWidth`** — square, slab and 45°-rotated diamond, which is what
+  distinguishes it from `2A/P`.
+
+`scripts/demo.ts` and `scripts/buildings.ts` exercise the real network path and
+write real files; they are the end-to-end check.
+
+---
+
+## 9. Roadmap
+
+1. **Water** — recessed flat planes from OSM. Biggest visual upgrade per unit of
+   effort for anywhere coastal, and it is what would let water-depth clamping
+   become a safe default.
+2. **Base label** — engraved place name and coordinates on the rim. Cheap, and
+   disproportionately important for gift and retail appeal.
+3. **Roads** — engraved channels. Needs careful minimum-width handling.
+4. **Multi-part tiling** — split oversized areas with alignment pins.
+5. **Better building data** — Overture Maps merges OSM + Microsoft + Esri with
+   much better global coverage and more heights. It is cloud Parquet, so it wants
+   a backend; the `BuildingSource` interface already exists for it to slot into.
+6. **Server rendering** — `buildModel` already runs in Node. Add an HTTP wrapper
+   and a job queue when paid high-resolution renders are needed.
+7. **Single manifold mesh** — currently parts are separate solids that the slicer
+   unions. If a truly single watertight mesh is ever needed, `manifold-3d` has a
+   WASM build and runs in the same worker.

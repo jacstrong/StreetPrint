@@ -58,11 +58,13 @@ interface Props {
   widthKm: number;
   heightKm: number;
   onCentreChange: (centre: [number, number]) => void;
+  /** Fires true while the map is being panned or zoomed, false once it settles. */
+  onInteractingChange?: (interacting: boolean) => void;
 }
 
 interface Box { left: number; top: number; width: number; height: number }
 
-export function MapPicker({ centre, widthKm, heightKm, onCentreChange }: Props) {
+export function MapPicker({ centre, widthKm, heightKm, onCentreChange, onInteractingChange }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const [box, setBox] = useState<Box | null>(null);
@@ -72,6 +74,8 @@ export function MapPicker({ centre, widthKm, heightKm, onCentreChange }: Props) 
   sizeRef.current = { widthKm, heightKm };
   const emitRef = useRef(onCentreChange);
   emitRef.current = onCentreChange;
+  const interactRef = useRef(onInteractingChange);
+  interactRef.current = onInteractingChange;
   /** Centre we last reported upward, so we can tell our own moves from prop changes. */
   const selfMoveRef = useRef<[number, number]>(centre);
 
@@ -108,17 +112,30 @@ export function MapPicker({ centre, widthKm, heightKm, onCentreChange }: Props) 
         center: centre,
         zoom: 12,
         attributionControl: { compact: true },
+        // The selection box is locked to the map centre, so cursor-anchored
+        // zoom slides the box out from under the pointer. Anchor to centre and
+        // the box stays put while the world scales around it.
+        scrollZoom: { around: 'center' },
+        touchZoomRotate: { around: 'center' },
+      });
+      // doubleClickZoom has no around-centre option, so drive it by hand.
+      map.doubleClickZoom.disable();
+      map.on('dblclick', (e) => {
+        e.preventDefault();
+        map?.zoomTo(map.getZoom() + (e.originalEvent.shiftKey ? -1 : 1));
       });
       map.addControl(new maplibregl.NavigationControl(), 'top-right');
       mapRef.current = map;
       if (import.meta.env.DEV) (window as unknown as Record<string, unknown>).__map = map;
 
+      map.on('movestart', () => interactRef.current?.(true));
       map.on('move', sync);
       map.on('moveend', () => {
         if (!map) return;
         const c = map.getCenter();
         selfMoveRef.current = [c.lng, c.lat];
         emitRef.current([c.lng, c.lat]);
+        interactRef.current?.(false);
       });
       map.on('load', sync);
     };
