@@ -1,0 +1,91 @@
+/// <reference lib="webworker" />
+import type { ModelSpec } from '@street-print/spec';
+import { buildModel, exportModel, type ExportFormat, type Progress } from '@street-print/pipeline';
+import type { BuildResult } from '@street-print/pipeline';
+
+export interface BuildRequest { type: 'build'; id: number; spec: ModelSpec }
+export interface ExportRequest { type: 'export'; id: number; format: ExportFormat }
+export type WorkerRequest = BuildRequest | ExportRequest;
+
+export interface ProgressMessage { type: 'progress'; id: number; progress: Progress }
+export interface ResultMessage {
+  type: 'result'; id: number;
+  positions: Float32Array; indices: Uint32Array;
+  summary: BuildSummary;
+}
+export interface ExportMessage {
+  type: 'exported'; id: number; filename: string; mime: string; bytes: Uint8Array;
+}
+export interface ErrorMessage { type: 'error'; id: number; message: string }
+export type WorkerResponse = ProgressMessage | ResultMessage | ExportMessage | ErrorMessage;
+
+/** Everything the UI needs, minus the geometry itself. */
+export interface BuildSummary {
+  frame: BuildResult['frame'];
+  analysis: BuildResult['analysis'];
+  report: BuildResult['parts'][number]['report'];
+  gridWidth: number;
+  gridHeight: number;
+  gridResolutionM: number;
+  repairedSamples: number;
+  attribution: string[];
+  elapsedMs: number;
+}
+
+let current: BuildResult | null = null;
+let inFlight: AbortController | null = null;
+
+self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+  const msg = event.data;
+
+  if (msg.type === 'export') {
+    if (!current) return post({ type: 'error', id: msg.id, message: 'nothing built yet' });
+    const file = exportModel(current, msg.format);
+    return post(
+      { type: 'exported', id: msg.id, filename: file.filename, mime: file.mime, bytes: file.bytes },
+      [file.bytes.buffer],
+    );
+  }
+
+  // A newer request supersedes whatever is still running.
+  inFlight?.abort();
+  const controller = new AbortController();
+  inFlight = controller;
+
+  try {
+    const result = await buildModel(msg.spec, {
+      signal: controller.signal,
+      onProgress: (progress) => post({ type: 'progress', id: msg.id, progress }),
+    });
+    if (controller.signal.aborted) return;
+    current = result;
+
+    const part = result.parts[0];
+    // Copy so the transfer does not detach the buffers held by `current`,
+    // which the export path still needs.
+    const positions = Float32Array.from(part.mesh.positions);
+    const indices = Uint32Array.from(part.mesh.indices);
+
+    post({
+      type: 'result', id: msg.id, positions, indices,
+      summary: {
+        frame: result.frame,
+        analysis: result.analysis,
+        report: part.report,
+        gridWidth: result.grid.width,
+        gridHeight: result.grid.height,
+        gridResolutionM: result.grid.resolutionM,
+        repairedSamples: result.grid.repairedSamples,
+        attribution: result.attribution,
+        elapsedMs: result.elapsedMs,
+      },
+    }, [positions.buffer, indices.buffer]);
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') return;
+    post({ type: 'error', id: msg.id, message: (err as Error)?.message ?? String(err) });
+  }
+};
+
+function post(message: WorkerResponse, transfer: Transferable[] = []): void {
+  (self as unknown as Worker).postMessage(message, transfer);
+}

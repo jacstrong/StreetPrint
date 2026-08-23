@@ -1,0 +1,21 @@
+{
+  "name": "street-print",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @street-print/web dev",
+    "build": "pnpm --filter @street-print/web build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "tsx --test packages/core/src/*.test.ts packages/sources/src/*.test.ts",
+    "demo": "tsx scripts/demo.ts"
+  },
+  "devDependencies": {
+    "@street-print/core": "workspace:*",
+    "@street-print/pipeline": "workspace:*",
+    "@street-print/sources": "workspace:*",
+    "@street-print/spec": "workspace:*",
+    "@types/node": "^26.2.0",
+    "tsx": "^4.20.3",
+    "typescript": "^5.9.2"
+  }
+}

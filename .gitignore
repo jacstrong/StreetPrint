@@ -1,0 +1,6 @@
+node_modules/
+dist/
+out/
+*.stl
+*.3mf
+.DS_Store
