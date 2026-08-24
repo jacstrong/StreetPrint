@@ -3,6 +3,7 @@ export * from './frame.ts';
 export * from './mesh.ts';
 export * from './terrain.ts';
 export * from './buildings.ts';
+export * from './roofs.ts';
 export * from './surface.ts';
 export * from './validate.ts';
 export * from './printability.ts';

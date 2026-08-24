@@ -1,4 +1,5 @@
 import type { BBox } from '@street-print/spec';
+import type { RoofShape } from '@street-print/core';
 import type {
   BuildingFeature, FetchOptions, OsmFeatures, OsmSource, RoadFeature, WaterFeature,
 } from './types.ts';
@@ -283,7 +284,11 @@ function fromWay(el: OverpassElement): BuildingFeature | null {
   if (!el.geometry || el.geometry.length < 4) return null;
   const ring = closeRing(el.geometry.map((n) => [n.lon, n.lat] as [number, number]));
   if (ring.length < 4) return null;
-  return { ring, ...heightOf(el.tags ?? {}), kind: el.tags?.building, name: el.tags?.name };
+  const tags = el.tags ?? {};
+  return {
+    ring, ...heightOf(tags), ...roofOf(tags),
+    kind: tags.building, name: tags.name,
+  };
 }
 
 function fromRelation(el: OverpassElement): BuildingFeature | null {
@@ -298,12 +303,14 @@ function fromRelation(el: OverpassElement): BuildingFeature | null {
   outers.sort((a, b) => Math.abs(signedArea(b)) - Math.abs(signedArea(a)));
   const ring = outers[0];
 
+  const tags = el.tags ?? {};
   return {
     ring,
     holes: inners.filter((h) => h.length >= 4),
-    ...heightOf(el.tags ?? {}),
-    kind: el.tags?.building,
-    name: el.tags?.name,
+    ...heightOf(tags),
+    ...roofOf(tags),
+    kind: tags.building,
+    name: tags.name,
   };
 }
 
@@ -363,6 +370,37 @@ function signedArea(ring: Array<[number, number]>): number {
     sum += (ring[j][0] - ring[i][0]) * (ring[j][1] + ring[i][1]);
   }
   return sum / 2;
+}
+
+/**
+ * OSM roof:shape values mapped onto the shapes we can actually build.
+ *
+ * The tag has a long tail of decorative forms. Anything domed or conical
+ * becomes a pyramid, anything with a ridge becomes a gable: at 1:10,000 the
+ * distinction between a gambrel and a saltbox is well under a nozzle width.
+ */
+const ROOF_SHAPES: Record<string, RoofShape> = {
+  flat: 'flat',
+  skillion: 'skillion', lean_to: 'skillion', shed: 'skillion',
+  gabled: 'gabled', gambrel: 'gabled', saltbox: 'gabled',
+  'half-hipped': 'gabled', 'side_hipped': 'gabled',
+  hipped: 'hipped', mansard: 'hipped', 'hipped-and-gabled': 'hipped',
+  pyramidal: 'pyramidal', dome: 'pyramidal', onion: 'pyramidal',
+  cone: 'pyramidal', round: 'pyramidal', conical: 'pyramidal',
+};
+
+function roofOf(tags: Record<string, string>): {
+  roofShape: RoofShape | null;
+  roofHeightM: number | null;
+} {
+  const shape = ROOF_SHAPES[tags['roof:shape'] ?? ''] ?? null;
+
+  let roofHeightM = parseLength(tags['roof:height']);
+  if (roofHeightM === null) {
+    const levels = parseNumber(tags['roof:levels']);
+    if (levels !== null && levels > 0) roofHeightM = levels * 2.5;
+  }
+  return { roofShape: shape, roofHeightM: roofHeightM && roofHeightM > 0 ? roofHeightM : null };
 }
 
 /* ---- Height inference ---- */

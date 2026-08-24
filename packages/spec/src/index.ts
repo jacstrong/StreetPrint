@@ -43,6 +43,14 @@ export interface PrintSettings {
   buildingHeightScale: number;
   /** What to do with footprints too narrow to print at the chosen scale. */
   thinBuildings: 'widen' | 'drop' | 'keep';
+  /**
+   * Roof handling. 'auto' infers a shape from size and type where none is
+   * mapped, which is nearly everywhere; 'tagged' uses only what the data says;
+   * 'flat' keeps every building a box.
+   */
+  roofs: 'auto' | 'tagged' | 'flat';
+  /** Pitch used for inferred roofs, in radians. */
+  roofPitchRad: number;
 }
 
 /** How the map layers are rendered into the printed surface. */
@@ -67,7 +75,13 @@ export interface SurfaceSettings {
 
 export interface SourceSettings {
   elevation: string;
-  buildings: string;
+  /** Provider for OSM vector data: water, roads, and OSM-sourced footprints. */
+  osm: string;
+  /**
+   * Where building footprints come from. Water and roads always come from OSM
+   * regardless -- Overture's other themes are not wired up.
+   */
+  buildings: 'overpass' | 'overture';
 }
 
 export interface ModelSpec {
@@ -107,8 +121,10 @@ export const DEFAULT_SPEC: Omit<ModelSpec, 'bbox'> = {
     minPerimeters: 2,
     buildingHeightScale: 1,
     thinBuildings: 'widen',
+    roofs: 'auto',
+    roofPitchRad: (30 * Math.PI) / 180,
   },
-  sources: { elevation: 'terrarium', buildings: 'overpass' },
+  sources: { elevation: 'terrarium', osm: 'overpass', buildings: 'overture' },
   surface: {
     seaFromElevation: true,
     waterDropMm: 0.9,

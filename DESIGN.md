@@ -221,6 +221,69 @@ response size in a city.
 
 ---
 
+## 6a. Buildings: coverage and realism
+
+### OpenStreetMap runs out outside cities
+
+Over Price, Utah -- a town of about 8,300 -- OSM has **361** buildings, none of
+them with a height. Overture has **2,686**, of which 2,548 come from Microsoft's
+machine-learned footprints, and 1,682 carry a measured height. Small towns are
+not badly mapped in Overture; they are simply absent from OSM.
+
+`sources.buildings` chooses between them. Water and roads always come from OSM
+regardless -- Overture's other themes are not wired up.
+
+**Overture cannot be queried from a browser.** It is Parquet on S3, read with
+DuckDB, and a query takes ~30s because DuckDB has to scan footer metadata across
+the whole release before it can prune by bbox. So:
+
+- `packages/sources/src/overture-node.ts` does the extraction. Node only; import
+  it by path, never through the package index, or `node:fs` and DuckDB end up in
+  the browser bundle.
+- Results snap to a coarse **0.1 degree** grid and are cached to disk. Query cost
+  is dominated by metadata scanning rather than area, so a wide box costs the
+  same as a narrow one and serves far more of the map. One slow query covers a
+  whole town and every session after it.
+- `apps/web/overture-plugin.ts` serves `/api/overture` from the Vite dev server,
+  using `ssrLoadModule` so the TypeScript extractor runs without a second
+  process. The response is trimmed to the requested bbox; a cache hit answers in
+  under 50 ms.
+
+> This is a development affordance, **not a deployment story**. A production
+> build has no such endpoint: the client gets a 404 and falls back to OSM with an
+> informational note. Shipping Overture means a real service running the same
+> extractor, or preprocessing Overture into tiles served statically.
+
+Overture heights come from stereo imagery rather than survey and read low -- a
+median of 3.9 m across Price, where a single-storey house measures nearer 5 m to
+the ridge. Still far better than guessing from the building type, which is the
+only alternative when OSM has nothing.
+
+### Roofs are what make a small town read as one
+
+A 4 m flat pad is not a house at any scale; a 4 m wall with a pitched roof is.
+Roofs matter most exactly where OSM is thinnest.
+
+Roofs are emitted as **separate closed solids** over each footprint's
+minimum-area oriented bounding box, found by rotating calipers. Why not shape the
+building's top cap: a roof is a height function over the footprint, and giving
+that footprint's earcut triangulation a ridge would need constrained edges,
+which earcut does not support. A small prism over the bounding box sidesteps it
+-- trivially watertight, and the slicer unions it with the walls exactly as it
+already unions buildings with terrain. The box overhangs an irregular footprint
+slightly, which reads as eaves.
+
+The stated height is treated as the **total silhouette**, with the roof carved
+out of it rather than stacked on top. OSM's `height` means the full height
+including the roof, so stacking would inflate every building beyond what the
+data claims. A roof may take at most 45% of the height, so walls never vanish.
+
+Almost nothing is tagged: neither OSM nor Overture had a single `roof:shape`
+across the whole of Price. So shape is inferred, with footprint area carrying
+most of the signal -- small means house means pitched, large means flat.
+
+---
+
 ## 7. Things that cost real time
 
 Each of these is a trap that looks like it works until it doesn't.
@@ -326,6 +389,11 @@ Cache bookkeeping was attached with `pending.finally(() => map.delete(key))`.
 became an unhandled rejection on *every failed fetch* -- console noise in the
 browser and a hard crash in Node, entirely separate from the caller's own error
 handling. The tests caught it; nothing else would have.
+
+### A skillion roof is a prism, not a box with a tilted lid
+Building it as a box and lifting two of the top corners leaves the low edge with
+two coincident vertices, and four zero-area faces with them. The low edge has to
+reuse the base vertices. The validator caught it; nothing else would have.
 
 ### earcut fails silently on self-intersecting input
 OSM does contain self-intersecting outlines. `deviation()` compares triangulated

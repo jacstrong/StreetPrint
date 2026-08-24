@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_SPEC, makeSpec } from '@street-print/spec';
-import { buildBuildingSolids, minimumWidth, type BuildingInput } from './buildings.ts';
+import { buildBuildingSolids, inferRoofShape, minimumWidth, type BuildingInput } from './buildings.ts';
 import { buildTerrainSolid, type HeightGrid } from './terrain.ts';
 import { validateMesh, isPrintable } from './validate.ts';
 import { mmToLonLat, lonLatToMm } from './frame.ts';
@@ -155,4 +155,80 @@ test('geo round-trip through model space is stable', () => {
   const [x, y] = lonLatToMm(frame, lon, lat);
   const [lon2, lat2] = mmToLonLat(frame, x, y);
   assert.ok(Math.abs(lon - lon2) < 1e-9 && Math.abs(lat - lat2) < 1e-9);
+});
+
+
+/* ---- Roofs ---- */
+
+test('roof shape is inferred from size and type', () => {
+  // A small footprint with nothing else known is a house.
+  assert.equal(inferRoofShape(undefined, 160), 'gabled');
+  // Something the size of a supermarket is not.
+  assert.equal(inferRoofShape(undefined, 4000), 'flat');
+  // An explicit type overrides size in both directions.
+  assert.equal(inferRoofShape('warehouse', 100), 'flat');
+  assert.equal(inferRoofShape('church', 900), 'gabled');
+  assert.equal(inferRoofShape('shed', 20), 'skillion');
+  // Even a pitched type gives up once it is enormous.
+  assert.equal(inferRoofShape('residential', 5000), 'flat');
+});
+
+/** A rectangle of the given real-world metres, centred on the model. */
+function houseRing(g: HeightGrid, widthM: number, depthM: number): number[][] {
+  const mm = frameOf(g).mmPerMeter;
+  const w = (widthM * mm) / 2, d = (depthM * mm) / 2;
+  return ringAt(g, [[-w, -d], [w, -d], [w, d], [-w, d]]);
+}
+
+test('a roof is carved out of the stated height, not stacked on top', () => {
+  const g = flatGrid();
+  const frame = frameOf(g);
+  const ring = houseRing(g, 20, 14);        // 280 m2, house-sized
+  const heightM = 12;
+
+  const withRoof = buildBuildingSolids(
+    [{ ring, heightM, heightSource: 'tag' }], frame, g, { ...print, roofs: 'auto' });
+  const flat = buildBuildingSolids(
+    [{ ring, heightM, heightSource: 'tag' }], frame, g, { ...print, roofs: 'flat' });
+
+  const peak = (m: { positions: Float32Array }) => {
+    let z = -Infinity;
+    for (let i = 2; i < m.positions.length; i += 3) z = Math.max(z, m.positions[i]);
+    return z;
+  };
+
+  assert.equal(withRoof.stats.roofs.gabled, 1, 'a 280 m2 footprint should get a gable');
+  // The silhouette must match: OSM height means total height including roof.
+  assert.ok(Math.abs(peak(withRoof.mesh) - peak(flat.mesh)) < 1e-3,
+    `roofed peak ${peak(withRoof.mesh)} should equal flat peak ${peak(flat.mesh)}`);
+  check(withRoof.mesh, 'roofed building');
+});
+
+test('a tagged roof shape overrides the inferred one', () => {
+  const g = flatGrid();
+  const frame = frameOf(g);
+  const ring = houseRing(g, 20, 14);
+  const { stats } = buildBuildingSolids(
+    [{ ring, heightM: 12, heightSource: 'tag', roofShape: 'pyramidal' }],
+    frame, g, { ...print, roofs: 'auto' });
+  assert.equal(stats.roofs.pyramidal, 1);
+  assert.equal(stats.roofs.gabled, 0);
+});
+
+test('roofs never break watertightness across a mixed block', () => {
+  const g = flatGrid();
+  const frame = frameOf(g);
+  const shapes = ['gabled', 'hipped', 'pyramidal', 'skillion', 'flat'] as const;
+  const buildings: BuildingInput[] = shapes.map((roofShape, i) => {
+    const x = -70 + i * 30;
+    return {
+      ring: ringAt(g, [[x, -10], [x + 22, -10], [x + 22, 14], [x, 14]]),
+      heightM: 9 + i * 3,
+      heightSource: 'tag' as const,
+      roofShape,
+    };
+  });
+  const { mesh, stats } = buildBuildingSolids(buildings, frame, g, { ...print, roofs: 'auto' });
+  assert.equal(stats.placed, shapes.length);
+  check(mesh, 'mixed roof shapes');
 });

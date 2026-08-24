@@ -20,6 +20,7 @@ const PRESETS: Preset[] = [
   { name: 'Chicago Loop',       centre: [ -87.6250, 41.8820], km: 2,   zExaggeration: 2, city: true },
   { name: 'Paris (Louvre)',     centre: [   2.3364, 48.8600], km: 2,   zExaggeration: 2, city: true },
   { name: 'Venice',             centre: [  12.3350, 45.4370], km: 2.4, zExaggeration: 3, city: true },
+  { name: 'Price, Utah',        centre: [-110.8105, 39.5995], km: 2.6, zExaggeration: 1.5, city: true },
   { name: 'Mount Rainier',      centre: [-121.7603, 46.8523], km: 14,  zExaggeration: 1, city: false },
   { name: 'Grand Canyon',       centre: [-112.1129, 36.0900], km: 15,  zExaggeration: 1, city: false },
   { name: 'Matterhorn',         centre: [   7.6586, 45.9763], km: 8,   zExaggeration: 1, city: false },
@@ -46,12 +47,13 @@ export function App() {
   const [wireframe, setWireframe] = useState(false);
   const [interacting, setInteracting] = useState(false);
   const [waterDepthM, setWaterDepthM] = useState<number | null>(restored?.waterDepthM ?? null);
+  const [sources, setSources] = useState(restored?.sources ?? DEFAULT_SPEC.sources);
 
   const spec: ModelSpec = useMemo(
     () => makeSpec(bboxFromCentre(centre[0], centre[1], widthKm, heightKm), {
-      print, resolution, label, layers, surface, waterDepthM,
+      print, resolution, label, layers, surface, waterDepthM, sources,
     }),
-    [centre, widthKm, heightKm, print, resolution, label, layers, surface, waterDepthM],
+    [centre, widthKm, heightKm, print, resolution, label, layers, surface, waterDepthM, sources],
   );
 
   // Every model is a permalink -- the same spec will drive server-side rendering.
@@ -199,6 +201,28 @@ export function App() {
           </label>
           {layers.buildings && (
             <>
+              <Field label="Footprint source" value="">
+                <select value={sources.buildings}
+                  onChange={(e) => setSources({ ...sources, buildings: e.target.value as typeof sources.buildings })}>
+                  <option value="overpass">OpenStreetMap only</option>
+                  <option value="overture">Overture (adds ML footprints)</option>
+                </select>
+              </Field>
+              <Field label="Roofs" value="">
+                <select value={print.roofs}
+                  onChange={(e) => setPrint({ ...print, roofs: e.target.value as typeof print.roofs })}>
+                  <option value="auto">Pitched where it fits</option>
+                  <option value="tagged">Only where mapped</option>
+                  <option value="flat">All flat</option>
+                </select>
+              </Field>
+              {print.roofs !== 'flat' && (
+                <Field label="Roof pitch" value={`${Math.round((print.roofPitchRad * 180) / Math.PI)}°`}>
+                  <input type="range" min={10} max={55} step={1}
+                    value={Math.round((print.roofPitchRad * 180) / Math.PI)}
+                    onChange={(e) => setPrint({ ...print, roofPitchRad: (+e.target.value * Math.PI) / 180 })} />
+                </Field>
+              )}
               <Field label="Building height" value={`${print.buildingHeightScale.toFixed(2)}x`}>
                 <input type="range" min={0.25} max={3} step={0.05} value={print.buildingHeightScale}
                   onChange={(e) => setPrint({ ...print, buildingHeightScale: +e.target.value })} />
@@ -272,6 +296,9 @@ export function App() {
                   <Stat k="Heights known" v={
                     `${Math.round(((summary.buildings.byHeightSource.tag + summary.buildings.byHeightSource.levels) /
                       Math.max(1, summary.buildings.placed)) * 100)}%`} />
+                  <Stat k="Pitched roofs" v={
+                    `${(summary.buildings.roofs.gabled + summary.buildings.roofs.hipped +
+                       summary.buildings.roofs.pyramidal + summary.buildings.roofs.skillion).toLocaleString()}`} />
                 </dl>
               )}
 

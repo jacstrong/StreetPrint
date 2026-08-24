@@ -1,4 +1,5 @@
 import type { BBox } from '@street-print/spec';
+import type { RoofShape } from '@street-print/core';
 
 /** A north-up, row-major raster of elevations in metres, sampled over `bbox`. */
 export interface ElevationGrid {
@@ -44,6 +45,9 @@ export interface BuildingFeature {
   heightSource: 'tag' | 'levels' | 'inferred';
   kind?: string;
   name?: string;
+  /** From roof:shape where mapped; null means infer one. */
+  roofShape?: RoofShape | null;
+  roofHeightM?: number | null;
 }
 
 /** A closed water area: lake, reservoir, river polygon. Rings are [lon, lat]. */

@@ -4,3 +4,4 @@ out/
 *.stl
 *.3mf
 .DS_Store
+.cache/

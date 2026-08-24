@@ -4,6 +4,7 @@ import type { PrintSettings } from '@street-print/spec';
 import { MeshBuilder, type TriMesh } from './mesh.ts';
 import { elevToMm, lonLatToMm, mmToLonLat, type ModelFrame } from './frame.ts';
 import { sampleGridElevation, type HeightGrid } from './terrain.ts';
+import { emitRoof, orientedBoundingBox, roofRiseM, type RoofShape } from './roofs.ts';
 
 export interface BuildingInput {
   /** Outer ring as [lon, lat] pairs, closed or not. */
@@ -13,6 +14,10 @@ export interface BuildingInput {
   heightSource: 'tag' | 'levels' | 'inferred';
   kind?: string;
   name?: string;
+  /** From roof:shape when mapped. Otherwise inferred from size and type. */
+  roofShape?: RoofShape | null;
+  /** From roof:height when mapped, in metres. */
+  roofHeightM?: number | null;
 }
 
 export interface BuildingStats {
@@ -26,6 +31,7 @@ export interface BuildingStats {
   tallestM: number;
   /** Narrowest footprint actually placed, in real metres. */
   narrowestM: number;
+  roofs: Record<RoofShape, number>;
 }
 
 export interface BuildingsResult {
@@ -41,6 +47,38 @@ const EMBED_MM = 0.6;
 const WELD_MM = 0.01;
 /** Ceiling on centroid widening, so a sliver never balloons into a blob. */
 const MAX_WIDEN = 3;
+/** Most of a building's height a roof may claim, so walls never vanish. */
+const MAX_ROOF_FRACTION = 0.45;
+/** Above this footprint area a building is assumed to have a flat roof. */
+const PITCHED_ROOF_MAX_AREA_M2 = 400;
+
+/** OSM building values that are flat-roofed whatever their size. */
+const FLAT_ROOF_KINDS = new Set([
+  'commercial', 'retail', 'supermarket', 'industrial', 'warehouse', 'office',
+  'apartments', 'hotel', 'hospital', 'parking', 'garages', 'roof', 'canopy',
+  'civic', 'public', 'government', 'train_station', 'stadium', 'construction',
+]);
+
+/** Values that read as pitched even when the footprint is large. */
+const PITCHED_ROOF_KINDS = new Set([
+  'house', 'detached', 'semidetached_house', 'terrace', 'bungalow',
+  'residential', 'church', 'chapel', 'cathedral', 'barn', 'farm', 'hut', 'cabin',
+]);
+
+/**
+ * Guesses a roof shape when nothing is mapped -- which is almost always. Neither
+ * OSM nor Overture had a single `roof:shape` across the whole of Price.
+ *
+ * Size carries most of the signal: a small footprint is a house and a house has
+ * a pitched roof, while anything large enough to need a flat roof structurally
+ * usually has one. Sheds get a lean-to, which is what sheds have.
+ */
+export function inferRoofShape(kind: string | undefined, areaM2: number): RoofShape {
+  if (kind && FLAT_ROOF_KINDS.has(kind)) return 'flat';
+  if (kind === 'shed' || kind === 'carport') return 'skillion';
+  if (kind && PITCHED_ROOF_KINDS.has(kind)) return areaM2 > 1200 ? 'flat' : 'gabled';
+  return areaM2 <= PITCHED_ROOF_MAX_AREA_M2 ? 'gabled' : 'flat';
+}
 
 /**
  * Extrudes building footprints into printable solids sitting on the terrain.
@@ -63,6 +101,7 @@ export function buildBuildingSolids(
     droppedOutside: 0, droppedTiny: 0, droppedBadGeometry: 0, widened: 0,
     byHeightSource: { tag: 0, levels: 0, inferred: 0 },
     tallestM: 0, narrowestM: Infinity,
+    roofs: { flat: 0, gabled: 0, hipped: 0, pyramidal: 0, skillion: 0 },
   };
 
   const halfW = frame.widthMm / 2;
@@ -115,7 +154,8 @@ export function buildBuildingSolids(
       const pieceHoles = piece.slice(1).map(cleanRing).filter((h) => h.length >= 3);
 
       // --- Minimum printable width: the narrow dimension is what fails first.
-      if (Math.abs(signedArea(ring)) <= 0) { stats.droppedBadGeometry++; continue; }
+      const areaMm2 = Math.abs(signedArea(ring));
+      if (areaMm2 <= 0) { stats.droppedBadGeometry++; continue; }
 
       let widthMm = minimumWidth(ring);
       if (widthMm < minWallMm) {
@@ -153,14 +193,46 @@ export function buildBuildingSolids(
       const topZ = groundMax + building.heightM * heightFactor;
       if (topZ - bottomZ < 0.2) { stats.droppedTiny++; continue; }
 
+      // --- Roof. The stated height is treated as the *total* silhouette, with
+      //     the roof carved out of it rather than stacked on top: OSM's `height`
+      //     means the full height including the roof, and stacking would inflate
+      //     every building beyond what the data actually claims.
+      const areaM2 = areaMm2 / (frame.mmPerMeter * frame.mmPerMeter);
+      const shape = print.roofs === 'flat'
+        ? 'flat'
+        : building.roofShape
+          ?? (print.roofs === 'auto' ? inferRoofShape(building.kind, areaM2) : 'flat');
+
+      let riseMm = 0;
+      if (shape !== 'flat') {
+        const obbForRise = orientedBoundingBox(ring);
+        const halfShortM = obbForRise
+          ? obbForRise.halfShort / frame.mmPerMeter
+          : Math.sqrt(areaM2) / 2;
+        const riseM = roofRiseM(halfShortM, building.roofHeightM ?? null, print.roofPitchRad);
+        riseMm = Math.min(
+          riseM * heightFactor,
+          (topZ - groundMax) * MAX_ROOF_FRACTION,     // never eat the whole wall
+        );
+      }
+      const eaveZ = topZ - riseMm;
+
       // --- Winding: outer counter-clockwise, holes clockwise, so the solid
       //     interior is always on the left. One wall formula then serves both.
       if (signedArea(ring) < 0) ring.reverse();
       for (const hole of pieceHoles) if (signedArea(hole) > 0) hole.reverse();
 
-      if (!emitSolid(mb, ring, pieceHoles, bottomZ, topZ)) {
+      if (!emitSolid(mb, ring, pieceHoles, bottomZ, eaveZ)) {
         stats.droppedBadGeometry++;
         continue;
+      }
+
+      if (riseMm > 0.01) {
+        const obb = orientedBoundingBox(ring);
+        if (obb && emitRoof(mb, obb, eaveZ, riseMm, shape)) stats.roofs[shape]++;
+        else stats.roofs.flat++;
+      } else {
+        stats.roofs.flat++;
       }
 
       placedAny = true;

@@ -7,8 +7,8 @@ import {
   type SurfaceStats, type TriMesh,
 } from '@street-print/core';
 import {
-  getElevationSource, getOsmSource,
-  type OsmFeatures, type ElevationGrid,
+  getElevationSource, getOsmSource, OvertureHttpSource, OvertureUnavailable,
+  type BuildingFeature, type OsmFeatures, type ElevationGrid,
 } from '@street-print/sources';
 
 export type Stage = 'fetching' | 'features' | 'meshing' | 'validating' | 'done';
@@ -30,6 +30,8 @@ export interface BuildOptions {
    * For tests, and for a future server that maintains its own OSM database.
    */
   features?: OsmFeatures;
+  /** Pre-fetched Overture footprints, bypassing the extractor service. */
+  overtureBuildings?: BuildingFeature[];
 }
 
 /**
@@ -130,7 +132,7 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
   if (wantsOsm && !features) {
     signal?.throwIfAborted();
     report('features', -1, 'Fetching map features');
-    const source = getOsmSource(spec.sources.buildings);
+    const source = getOsmSource(spec.sources.osm);
     try {
       features = await source.fetchFeatures(spec.bbox, { signal });
     } catch (err) {
@@ -190,7 +192,7 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
 
   const analysis = analysePrint(frame, meshReport, spec.print);
   const attribution = [grid.attribution];
-  if (features) attribution.push(getOsmSource(spec.sources.buildings).attribution);
+  if (features) attribution.push(getOsmSource(spec.sources.osm).attribution);
 
   if (osmError) {
     analysis.warnings.push({
@@ -213,11 +215,44 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
 
   describeSurface(surface, spec, analysis, roadInput.length);
 
+  // --- Footprints. Overture carries Microsoft's machine-learned buildings as
+  //     well as OSM, which is the difference between a mapped city centre and a
+  //     small town: 361 buildings against 2,686 over Price, Utah. It needs a
+  //     service to query it, so falling back to OSM has to be seamless.
+  let footprints: BuildingFeature[] = features?.buildings ?? [];
+  let footprintSource = 'OpenStreetMap';
+
+  if (spec.layers.buildings && spec.sources.buildings === 'overture') {
+    if (opts.overtureBuildings) {
+      footprints = opts.overtureBuildings;
+      footprintSource = 'Overture';
+    } else {
+      signal?.throwIfAborted();
+      report('features', -1, 'Fetching Overture footprints');
+      try {
+        const result = await new OvertureHttpSource().fetchBuildings(spec.bbox, { signal });
+        footprints = result.buildings;
+        footprintSource = 'Overture';
+        attribution.push(result.attribution);
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
+        // A missing service is a deployment fact, not a fault; a broken one is.
+        const absent = err instanceof OvertureUnavailable;
+        analysis.warnings.push({
+          level: absent ? 'info' : 'warn',
+          code: 'overture-unavailable',
+          message: absent
+            ? `Using OpenStreetMap footprints -- ${(err as Error).message}`
+            : `Falling back to OpenStreetMap footprints: ${(err as Error).message}`,
+        });
+      }
+    }
+  }
+
   // --- Buildings become a sibling part, sharing the same frame.
   let buildings: BuildingStats | null = null;
 
-  if (spec.layers.buildings && features) {
-    let footprints = features.buildings;
+  if (spec.layers.buildings && (features || footprints.length > 0)) {
     if (footprints.length > MAX_BUILDINGS) {
       // Keep the largest: they carry the character of the skyline, and dropping
       // small ones is what a coarser print would do anyway.
@@ -239,7 +274,7 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
     if (built.stats.placed > 0) {
       parts.push({ name: 'buildings', mesh: built.mesh, report: validateMesh(built.mesh) });
     }
-    describeBuildings(built.stats, analysis, spec.print.thinBuildings);
+    describeBuildings(built.stats, analysis, spec.print.thinBuildings, footprintSource);
   }
 
   if (spec.layers.label) {
@@ -323,12 +358,16 @@ function describeSurface(
 /** Turns building stats into the warnings the UI shows. */
 function describeBuildings(
   stats: BuildingStats, analysis: PrintAnalysis, thin: PrintSettings['thinBuildings'],
+  source: string,
 ): void {
   if (stats.input === 0) {
     analysis.warnings.push({
       level: 'warn', code: 'no-buildings',
-      message: 'OpenStreetMap has no building footprints mapped here. ' +
-        'Coverage is excellent in cities and patchy in rural areas.',
+      message: source === 'Overture'
+        ? 'No building footprints here, even in Overture.'
+        : 'OpenStreetMap has no building footprints mapped here. Coverage is excellent ' +
+          'in cities and patchy in small towns -- try the Overture source, which adds ' +
+          'machine-learned footprints.',
     });
     return;
   }
@@ -338,8 +377,8 @@ function describeBuildings(
     const pct = Math.round((guessed / Math.max(1, stats.placed)) * 100);
     analysis.warnings.push({
       level: pct > 50 ? 'warn' : 'info', code: 'inferred-heights',
-      message: `${pct}% of buildings (${guessed.toLocaleString()}) have no height or ` +
-        `floor count in OpenStreetMap; those heights are estimated from the building type.`,
+      message: `${pct}% of buildings (${guessed.toLocaleString()}) have no measured height ` +
+        `in ${source}; those are estimated from the building type and footprint.`,
     });
   }
 

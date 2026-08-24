@@ -3,8 +3,9 @@
 Turn any patch of the world into a 3D-printable model. Pick an area on a map,
 see the solid in your browser, download a print-ready 3MF or STL.
 
-Terrain, water, roads and buildings all work today. Base labels are designed for
-but not yet implemented.
+Terrain, water, roads and buildings all work today, with pitched roofs and
+optional Overture footprints. Base labels are designed for but not yet
+implemented.
 
 **See [DESIGN.md](DESIGN.md) for the architecture, the decisions behind it, and
 the traps worth knowing about before changing anything.**
@@ -16,7 +17,8 @@ pnpm install
 pnpm dev        # http://localhost:5173
 pnpm test       # geometry + data-cleaning tests
 pnpm demo       # terrain end-to-end against live data, writes to out/
-pnpm buildings  # terrain + buildings end-to-end, writes to out/
+pnpm buildings  # city models end-to-end, writes to out/
+pnpm price      # OSM vs Overture coverage, side by side
 ```
 
 ## How it is put together
@@ -65,8 +67,12 @@ Short version — the long version, with the reasoning, is in [DESIGN.md](DESIGN
 - **Print scale governs what is possible.** At 150 mm over 2 km a suburban house
   is 0.6 mm wide — thinner than two perimeters. The app warns before you waste
   filament.
-- **Most buildings have no height in OSM.** Only ~14% carry an explicit `height`
-  even downtown, so the inference chain is core, not a nicety.
+- **OSM runs out outside cities.** Price, Utah has 361 buildings in OSM and 2,686
+  in Overture, which folds in Microsoft's ML footprints. Switch source in the UI;
+  the extractor needs the dev server, and falls back to OSM without one.
+- **Most buildings have no height, and none have a roof shape.** Only ~14% carry
+  an explicit `height` even downtown, and Price had no `roof:shape` at all, so
+  both are inferred from type and footprint size.
 - **Water and roads are carved into the heightfield**, not added as solids, so
   the model stays one watertight mesh with no CSG.
 - **Overpass is free infrastructure.** One combined request per rebuild, snapped
