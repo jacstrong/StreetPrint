@@ -3,9 +3,9 @@
 Turn any patch of the world into a 3D-printable model. Pick an area on a map,
 see the solid in your browser, download a print-ready 3MF or STL.
 
-Terrain, water, roads, railways, airports and buildings all work today, with
-pitched roofs, optional Overture footprints, and optional multi-material output.
-Base labels are designed for but not yet implemented.
+Terrain, water, roads, railways, airports, parks, contours and buildings all work
+today, with pitched roofs, a raised nameplate, optional Overture footprints,
+optional multi-material output, and tiling for models larger than one bed.
 
 **See [DESIGN.md](DESIGN.md) for the architecture, the decisions behind it, and
 the traps worth knowing about before changing anything.**
@@ -21,6 +21,8 @@ pnpm buildings  # city models end-to-end, writes to out/
 pnpm price      # OSM vs Overture coverage, side by side
 pnpm multicolor # single vs multi-material output, side by side
 pnpm tiles      # split an oversized model into interlocking pieces
+pnpm everything # every layer at once, on Price, Utah
+pnpm font       # render the stroke font as ASCII, to check the glyph data
 ```
 
 ## How it is put together
@@ -82,6 +84,10 @@ Short version — the long version, with the reasoning, is in [DESIGN.md](DESIGN
   streams are all lines, so they are buffered to a width before rasterising.
 - **Tiles share one scale and one elevation datum.** Split the geography, not a
   finished mesh, or the pieces will not meet at the seams.
+- **Contour width is constant in plan, not in elevation**, or lines come out
+  hair-thin on cliffs and swallow gentle slopes whole.
+- **Bridges are causeways.** A real deck with a gap under it would be a
+  sub-millimetre span and would snap.
 - **Overpass is free infrastructure.** One combined request per rebuild, snapped
   to a grid, cached persistently, throttled, and cut off by a breaker after
   repeated failures. See [DESIGN.md](DESIGN.md#5-staying-welcome-on-overpass).

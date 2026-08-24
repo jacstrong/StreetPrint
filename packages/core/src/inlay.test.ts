@@ -22,6 +22,8 @@ function coastGrid(): HeightGrid {
 const settings = {
   seaLevelM: 0, waterDropMm: 1, waveAmplitudeMm: 0.2, waveSpacingMm: 3,
   roadDepthMm: 0.5, minRoadWidthMm: 1, railDepthMm: 0.7, pavedDepthMm: 0.25,
+  greenDepthMm: 0.2, bridgeClearanceMm: 0.4,
+  contourIntervalM: 0, contourDepthMm: 0.3, contourWidthMm: 0.6,
 };
 
 const at = (u: number, v: number): number[] => [
@@ -85,10 +87,11 @@ test('an inlay sits inside its own groove', () => {
 });
 
 test('two disjoint patches of one class still make one valid solid', () => {
+  // Both on the land side; a line over the sea would become a bridge instead.
   const { carved, frame } = carve({
     railways: [
-      { line: [at(0.15, 0.2), at(0.35, 0.2)], widthM: 20 },
-      { line: [at(0.65, 0.8), at(0.9, 0.8)], widthM: 20 },
+      { line: [at(0.45, 0.2), at(0.62, 0.2)], widthM: 20 },
+      { line: [at(0.75, 0.8), at(0.95, 0.8)], widthM: 20 },
     ],
   });
   const rail = buildInlaySolids(carved.grid, carved.reference, carved.classes, frame)

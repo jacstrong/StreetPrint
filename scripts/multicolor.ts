@@ -18,7 +18,7 @@ for (const multiMaterial of [false, true]) {
     resolution: 384,
     layers: {
       terrain: true, buildings: true, water: true, roads: true,
-      railways: true, aeroways: true, label: false,
+      railways: true, aeroways: true, green: true, contours: false, label: false,
     },
     print: { ...DEFAULT_SPEC.print, sizeMm: 180, zExaggeration: 1.5, multiMaterial },
     sources: { ...DEFAULT_SPEC.sources, buildings: 'overpass' },

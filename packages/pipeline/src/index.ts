@@ -2,9 +2,10 @@ import { strToU8, zipSync } from 'fflate';
 import type { ModelSpec, PrintSettings } from '@street-print/spec';
 import { isValidBBox } from '@street-print/spec';
 import {
-  analysePrint, applySurfaceLayers, buildBuildingSolids, buildInlaySolids,
-  buildTerrainSolid, buildTileJoiner, DEFAULT_JOINER, exportStl, exportThreeMf,
-  makeFrame, planTiles, validateMesh,
+  analysePrint, applySurfaceLayers, buildBuildingSolids, buildInlaySolids, resolveBuildingParts,
+  buildLabelPlate, buildTerrainSolid, buildTileJoiner, DEFAULT_JOINER, DEFAULT_LABEL,
+  exportStl, exportThreeMf, formatCoordinates, makeFrame, planTiles, validateMesh,
+  SIDE,
   type BuildingStats, type FrameDatum, type ModelFrame, type MeshReport,
   type PrintAnalysis, type SurfaceInput, type SurfaceStats, type TilePlan,
   type TileSpec, type TriMesh,
@@ -217,10 +218,12 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
     railways: spec.layers.railways ? (features?.railways ?? []) : [],
     pavedLines: spec.layers.aeroways ? (features?.aeroways ?? []) : [],
     pavedAreas: spec.layers.aeroways ? (features?.pavedAreas ?? []) : [],
+    greenAreas: spec.layers.green ? (features?.greenAreas ?? []) : [],
   };
 
   const wantsSurface = spec.layers.water || spec.layers.roads
-    || spec.layers.railways || spec.layers.aeroways;
+    || spec.layers.railways || spec.layers.aeroways || spec.layers.green
+    || spec.layers.contours;
 
   const carved = wantsSurface
     ? applySurfaceLayers(
@@ -240,6 +243,11 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
           minRoadWidthMm: spec.surface.minRoadWidthMm,
           railDepthMm: spec.layers.railways ? spec.surface.railDepthMm : 0,
           pavedDepthMm: spec.layers.aeroways ? spec.surface.pavedDepthMm : 0,
+          greenDepthMm: spec.layers.green ? spec.surface.greenDepthMm : 0,
+          bridgeClearanceMm: spec.surface.bridgeClearanceMm,
+          contourIntervalM: spec.layers.contours ? spec.surface.contourIntervalM : 0,
+          contourDepthMm: spec.surface.contourDepthMm,
+          contourWidthMm: spec.surface.contourWidthMm,
         },
       )
     : null;
@@ -335,6 +343,20 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
   let buildings: BuildingStats | null = null;
 
   if (spec.layers.buildings && (features || footprints.length > 0)) {
+    // Towers with setbacks are modelled as an outline plus building:part pieces.
+    // Drawn together the outline wins and the massing is lost.
+    if (features?.buildingParts?.length) {
+      const resolved = resolveBuildingParts(footprints, features.buildingParts);
+      footprints = resolved.buildings;
+      if (resolved.replaced > 0) {
+        analysis.warnings.push({
+          level: 'info', code: 'building-parts',
+          message: `${resolved.replaced.toLocaleString()} building${resolved.replaced === 1 ? '' : 's'} ` +
+            `replaced by their mapped parts, so setbacks and towers keep their shape.`,
+        });
+      }
+    }
+
     if (footprints.length > MAX_BUILDINGS) {
       // Keep the largest: they carry the character of the skyline, and dropping
       // small ones is what a coarser print would do anyway.
@@ -360,11 +382,43 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
     describeBuildings(built.stats, analysis, spec.print.thinBuildings, footprintSource);
   }
 
+  // --- Nameplate. Merged into the terrain part so it prints as one piece,
+  //     unless the text is getting its own filament.
   if (spec.layers.label) {
-    analysis.warnings.push({
-      level: 'info', code: 'layer-pending',
-      message: 'Base labels are not implemented yet.',
+    const label = buildLabelPlate(frame, {
+      ...DEFAULT_LABEL,
+      thicknessMm: spec.print.baseThicknessMm,
+      title: spec.label?.trim() || 'Untitled',
+      subtitle: spec.labelSubtitle
+        ?? formatCoordinates(frame.centerLat, frame.centerLon),
     });
+
+    if (label) {
+      const terrain = parts[0];
+      terrain.mesh = mergeMeshes([terrain.mesh, label.plate]);
+      terrain.report = validateMesh(terrain.mesh);
+
+      // The plate is not terrain, so extend the class array to cover its new
+      // vertices. Without this the preview falls back to LAND and shades the
+      // nameplate with the hypsometric ramp, which makes it look like a lawn.
+      if (terrain.vertexClasses) {
+        const grown = new Uint8Array(terrain.mesh.positions.length / 3).fill(SIDE);
+        grown.set(terrain.vertexClasses, 0);
+        terrain.vertexClasses = grown;
+      }
+
+      if (spec.print.multiMaterial) {
+        parts.push({ name: 'label', mesh: label.lettering, report: validateMesh(label.lettering) });
+      }
+
+      if (label.depthMm > frame.heightMm * 0.4) {
+        analysis.warnings.push({
+          level: 'info', code: 'large-plate',
+          message: 'The nameplate is large relative to the model. It reads better on a ' +
+            'bigger print, or with a shorter title.',
+        });
+      }
+    }
   }
 
   report('done', 1, 'Complete');
@@ -493,7 +547,9 @@ function describeBuildings(
  * parts already distinguishable instead of as a stack of identical grey objects.
  */
 const PART_COLOURS: Record<string, string> = {
-  terrain: '#6f8f5a',
+  terrain: '#8a8f6a',
+  label: '#2b2b2b',
+  green: '#4f7a42',
   buildings: '#d8d3c8',
   water: '#2f6f9f',
   roads: '#4a4a4f',

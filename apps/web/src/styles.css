@@ -182,6 +182,12 @@ body {
 
 .controls input[type="range"] { width: 100%; accent-color: var(--accent); }
 
+.controls input.text {
+  width: 100%; background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font-size: 12px;
+}
+.controls input.text:focus { outline: none; border-color: var(--accent); }
+
 .controls select {
   width: 100%; background: var(--panel-2); color: var(--text);
   border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px;

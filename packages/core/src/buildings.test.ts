@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_SPEC, makeSpec } from '@street-print/spec';
-import { buildBuildingSolids, inferRoofShape, minimumWidth, type BuildingInput } from './buildings.ts';
+import {
+  buildBuildingSolids, inferRoofShape, minimumWidth, resolveBuildingParts,
+  type BuildingInput,
+} from './buildings.ts';
 import { buildTerrainSolid, type HeightGrid } from './terrain.ts';
 import { validateMesh, isPrintable } from './validate.ts';
 import { mmToLonLat, lonLatToMm } from './frame.ts';
@@ -231,4 +234,74 @@ test('roofs never break watertightness across a mixed block', () => {
   const { mesh, stats } = buildBuildingSolids(buildings, frame, g, { ...print, roofs: 'auto' });
   assert.equal(stats.placed, shapes.length);
   check(mesh, 'mixed roof shapes');
+});
+
+/* ---- building:part ---- */
+
+test('a building covered by its parts is replaced by them', () => {
+  const outline: BuildingInput = {
+    ring: [[0, 0], [10, 0], [10, 10], [0, 10]], heightM: 100, heightSource: 'tag', name: 'Tower',
+  };
+  const parts: BuildingInput[] = [
+    { ring: [[0, 0], [10, 0], [10, 6], [0, 6]], heightM: 40, heightSource: 'tag' },
+    { ring: [[2, 6], [8, 6], [8, 10], [2, 10]], heightM: 120, heightSource: 'tag' },
+  ];
+  const r = resolveBuildingParts([outline], parts);
+  assert.equal(r.replaced, 1);
+  assert.equal(r.buildings.length, 2, 'the outline goes, the parts stay');
+  assert.ok(r.buildings.every((b) => b.name === 'Tower'), 'parts inherit the parent name');
+  assert.deepEqual(r.buildings.map((b) => b.heightM).sort((a, b) => a - b), [40, 120]);
+});
+
+test('a building barely covered keeps its outline', () => {
+  const outline: BuildingInput = {
+    ring: [[0, 0], [10, 0], [10, 10], [0, 10]], heightM: 30, heightSource: 'tag',
+  };
+  // An entrance canopy: 4% of the footprint. Dropping the building for this
+  // would leave a hole in the street.
+  const canopy: BuildingInput = {
+    ring: [[4, 0], [6, 0], [6, 1], [4, 1]], heightM: 4, heightSource: 'tag',
+  };
+  const r = resolveBuildingParts([outline], [canopy]);
+  assert.equal(r.replaced, 0);
+  assert.equal(r.buildings.length, 1);
+  assert.equal(r.buildings[0].heightM, 30);
+});
+
+test('a part inside two nested outlines goes to the smaller one', () => {
+  const big: BuildingInput = {
+    ring: [[0, 0], [20, 0], [20, 20], [0, 20]], heightM: 10, heightSource: 'tag', name: 'big',
+  };
+  const small: BuildingInput = {
+    ring: [[2, 2], [8, 2], [8, 8], [2, 8]], heightM: 10, heightSource: 'tag', name: 'small',
+  };
+  const part: BuildingInput = {
+    ring: [[2, 2], [8, 2], [8, 8], [2, 8]], heightM: 55, heightSource: 'tag',
+  };
+  const r = resolveBuildingParts([big, small], [part]);
+  assert.equal(r.replaced, 1);
+  assert.ok(r.buildings.some((b) => b.name === 'big' && b.heightM === 10), 'the big one survives');
+  assert.ok(r.buildings.some((b) => b.heightM === 55), 'the part replaced the small one');
+  assert.ok(!r.buildings.some((b) => b.name === 'small' && b.heightM === 10));
+});
+
+test('a part outside every outline is counted, not dropped silently', () => {
+  const outline: BuildingInput = {
+    ring: [[0, 0], [5, 0], [5, 5], [0, 5]], heightM: 10, heightSource: 'tag',
+  };
+  const stray: BuildingInput = {
+    ring: [[50, 50], [55, 50], [55, 55], [50, 55]], heightM: 10, heightSource: 'tag',
+  };
+  const r = resolveBuildingParts([outline], [stray]);
+  assert.equal(r.orphanParts, 1);
+  assert.equal(r.buildings.length, 1);
+});
+
+test('no parts means nothing changes', () => {
+  const outline: BuildingInput = {
+    ring: [[0, 0], [5, 0], [5, 5], [0, 5]], heightM: 10, heightSource: 'tag',
+  };
+  const r = resolveBuildingParts([outline], []);
+  assert.equal(r.replaced, 0);
+  assert.equal(r.buildings[0], outline);
 });

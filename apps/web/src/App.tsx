@@ -142,7 +142,7 @@ export function App() {
     setArea({ centre: p.centre, widthKm: p.km, heightKm: p.km });
     setLayers((l) => ({
       ...l, buildings: p.city, roads: p.city, water: true,
-      railways: p.city, aeroways: p.city,
+      railways: p.city, aeroways: p.city, green: p.city,
     }));
     setResolution(p.city ? 384 : 256);
     setPrint((s) => ({ ...s, zExaggeration: p.zExaggeration }));
@@ -314,6 +314,26 @@ export function App() {
           )}
 
           <label className="check strong">
+            <input type="checkbox" checked={layers.green}
+              onChange={(e) => setLayers({ ...layers, green: e.target.checked })} />
+            Parks and woods
+          </label>
+
+          <label className="check strong">
+            <input type="checkbox" checked={layers.contours}
+              onChange={(e) => setLayers({ ...layers, contours: e.target.checked })} />
+            Contour lines
+          </label>
+          {layers.contours && (
+            <Field label="Contour interval"
+              value={surface.contourIntervalM > 0 ? `${surface.contourIntervalM} m` : 'auto'}>
+              <input type="range" min={5} max={200} step={5}
+                value={surface.contourIntervalM || 20}
+                onChange={(e) => setSurface({ ...surface, contourIntervalM: +e.target.value })} />
+            </Field>
+          )}
+
+          <label className="check strong">
             <input type="checkbox" checked={layers.buildings}
               onChange={(e) => setLayers({ ...layers, buildings: e.target.checked })} />
             Buildings
@@ -370,6 +390,24 @@ export function App() {
           <hr />
           <h2 className="section">Output</h2>
 
+          <label className="check strong">
+            <input type="checkbox" checked={layers.label}
+              onChange={(e) => setLayers({ ...layers, label: e.target.checked })} />
+            Nameplate
+          </label>
+          {layers.label && (
+            <>
+              <Field label="Title" value="">
+                <input className="text" type="text" value={label}
+                  onChange={(e) => setLabel(e.target.value)} placeholder="Place name" />
+              </Field>
+              <p className="hint">
+                Raised lettering on a plate along the south edge. The second line defaults
+                to the centre coordinates.
+              </p>
+            </>
+          )}
+
           <Field label="Printer bed" value={`${bedMm} mm`}>
             <input type="range" min={120} max={400} step={10} value={bedMm}
               onChange={(e) => setBedMm(+e.target.value)} />
@@ -401,7 +439,6 @@ export function App() {
                 <Stat k="Sampling" v={`${summary.gridResolutionM.toFixed(1)} m per sample`} />
                 <Stat k="Min feature" v={`${summary.analysis.minFeatureM.toFixed(1)} m`} />
                 <Stat k="Triangles" v={summary.reports.reduce((n, r) => n + r.report.triangles, 0).toLocaleString()} />
-                <Stat k="Material" v={`~${summary.analysis.massTypicalG.toFixed(0)} g PLA`} />
                 <Stat k="Build time" v={`${summary.elapsedMs} ms${summary.cached ? ' (cached)' : ''}`} />
               </dl>
 
@@ -412,6 +449,14 @@ export function App() {
                   ))}
                 </dl>
               )}
+
+              <dl className="stats">
+                <Stat k="Print time" v={formatHours(summary.analysis.job.hours)} />
+                <Stat k="Filament" v={`${summary.analysis.job.filamentM.toFixed(1)} m`} />
+                <Stat k="Material" v={`${summary.analysis.job.massG.toFixed(0)} g`} />
+                <Stat k="Cost" v={`$${summary.analysis.job.cost.toFixed(2)}`} />
+                <Stat k="Layers" v={summary.analysis.job.layers.toLocaleString()} />
+              </dl>
 
               <div className={`verdict ${printable ? 'ok' : 'bad'}`}>
                 {printable
@@ -491,6 +536,15 @@ export function App() {
       </main>
     </div>
   );
+}
+
+/** Whole minutes under an hour, then hours and minutes. */
+function formatHours(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return '--';
+  if (hours < 1) return `${Math.round(hours * 60)} min`;
+  const h = Math.floor(hours);
+  const m = Math.round((hours - h) * 60);
+  return m === 0 ? `${h} h` : `${h} h ${m} min`;
 }
 
 const ROAD_DETAIL: Record<number, string> = {

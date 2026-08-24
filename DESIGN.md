@@ -392,6 +392,82 @@ weighting: on a warm cache the bar does not sit at 30% before it starts.
 
 ---
 
+## 6f. Contours, green space and bridges
+
+**Contour width is held constant in plan, not in elevation.** A fixed elevation
+band comes out hair-thin on a cliff and swallows whole hillsides where the ground
+is nearly flat. Dividing the elevation difference by the local gradient converts
+it into a horizontal distance, so every line prints the same width whatever the
+slope. Flat ground has no gradient and so gets no contours, which is correct.
+
+**Bridges are causeways.** A real deck with a gap beneath it would be a
+sub-millimetre span at these scales and would snap off, so a crossing rides just
+above the water it spans and the water surface carries on beneath. That is the
+honest representation at 1:15,000, and `bridgeClearanceMm: 0` restores the old
+behaviour of stopping at the bank.
+
+**Green space** is another area class, nearly free once the rasteriser existed.
+It fills the last large blank areas on a city model.
+
+---
+
+## 6g. The nameplate
+
+Text has to become geometry, and there are two ways in. Real glyph outlines mean
+bundling a TTF plus a parser to flatten its beziers, and the result still has to
+be stroked or filled. A **single-stroke font** is the shape an engraver would
+cut, it suits a raised nameplate, and it carries no licensing question. Glyphs
+live on a 3 x 6 lattice in `strokefont.ts`, which stays readable and checkable --
+`pnpm font` renders the whole set as ASCII, which is how the data was verified
+rather than trusted.
+
+**Lettering is raised, not engraved.** Engraving into a flat face needs a boolean
+subtraction that nothing else here requires. Raising it is just more prisms,
+printed without support because every face is vertical or flat, and it survives
+scaling down far better: a 0.4 mm groove disappears where a 0.4 mm ridge does
+not.
+
+Each stroke segment is its own closed box, extended half a stroke at each end so
+consecutive segments overlap at the joints. The slicer unions the overlaps for
+free, so no polygon union is needed and the mesh stays manifold because every box
+is independently closed. A long title is scaled down to fit rather than
+overflowing the plate.
+
+---
+
+## 6h. Building parts
+
+OSM models a tower with setbacks as a plain outline tagged with the full height,
+plus `building:part` polygons carrying the real massing. Drawn together the
+outline wins, because it is the tallest thing there, and the Empire State
+Building prints as a box.
+
+Parts are matched to their parent by **containment**, not by relation membership:
+`type=building` relations exist but are far from universal, while a part is
+always drawn inside the outline it refines. Where two outlines contain a part,
+the smaller one wins.
+
+The outline is only dropped when its parts actually cover at least half of it. A
+single small part -- an entrance canopy on a large building -- would otherwise
+delete the building and leave a hole in the street.
+
+---
+
+## 6i. What the print will actually cost
+
+The fill fraction is derived from the model's own surface area rather than
+assumed. A terrain model is nearly all shell -- a crinkled surface over a thin
+base -- so a flat "about a third of solid" guess is wrong in both directions
+depending on how rugged the ground is. Shell volume is surface area times wall
+thickness, and only what is left over gets infill.
+
+Time is extruded volume over volumetric flow, plus a fixed cost per layer, with a
+flow efficiency well under 1 because terrain is one long sparse contour after
+another. It will not match a slicer exactly; it is there to tell you whether this
+is a three-hour print or a three-day one before you commit.
+
+---
+
 ## 7. Things that cost real time
 
 Each of these is a trap that looks like it works until it doesn't.

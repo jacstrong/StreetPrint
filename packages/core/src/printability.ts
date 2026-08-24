@@ -22,19 +22,99 @@ export interface PrintAnalysis {
   /** Rough PLA mass. Solid figure is exact; the infill figure is an estimate. */
   massSolidG: number;
   massTypicalG: number;
+  /** What it will actually cost to print, approximately. */
+  job: JobEstimate;
   warnings: Warning[];
 }
 
+export interface JobSettings {
+  layerHeightMm: number;
+  /** Average print speed, mm/s. */
+  speedMmS: number;
+  /** Infill density, 0..1. */
+  infill: number;
+  filamentDiameterMm: number;
+  filamentPricePerKg: number;
+}
+
+export interface JobEstimate {
+  /** Share of the bounding volume that actually gets material. */
+  fillFraction: number;
+  extrudedCm3: number;
+  massG: number;
+  filamentM: number;
+  hours: number;
+  cost: number;
+  layers: number;
+}
+
+export const DEFAULT_JOB: JobSettings = {
+  layerHeightMm: 0.2,
+  speedMmS: 120,
+  infill: 0.15,
+  filamentDiameterMm: 1.75,
+  filamentPricePerKg: 24,
+};
+
+/**
+ * What the print will actually cost in time, filament and money.
+ *
+ * The fill fraction is derived from the model's own surface area rather than
+ * assumed. A terrain model is nearly all shell -- a crinkled surface over a thin
+ * base -- so a flat "about a third of solid" guess is wrong in both directions
+ * depending on how rugged the ground is. Shell volume is surface area times wall
+ * thickness, and only what is left over gets infill.
+ *
+ * Time is extruded volume over volumetric flow, plus a fixed cost per layer.
+ * It will not match a slicer exactly; it is meant to tell you whether this is a
+ * two-hour print or a two-day one before you commit.
+ */
+export function estimateJob(
+  volumeMm3: number, surfaceAreaMm2: number, heightMm: number,
+  print: PrintSettings, job: JobSettings = DEFAULT_JOB,
+): JobEstimate {
+  const wallMm = print.nozzleMm * print.minPerimeters;
+  const shellMm3 = Math.min(volumeMm3, surfaceAreaMm2 * wallMm);
+  const coreMm3 = Math.max(0, volumeMm3 - shellMm3);
+  const extrudedMm3 = shellMm3 + coreMm3 * job.infill;
+
+  const filamentArea = Math.PI * (job.filamentDiameterMm / 2) ** 2;
+  const filamentM = extrudedMm3 / filamentArea / 1000;
+  const massG = (extrudedMm3 / 1000) * PLA_DENSITY_G_CM3;
+
+  const flowMm3S = print.nozzleMm * job.layerHeightMm * job.speedMmS * FLOW_EFFICIENCY;
+  const layers = Math.max(1, Math.ceil(heightMm / job.layerHeightMm));
+  const seconds = extrudedMm3 / Math.max(0.1, flowMm3S) + layers * LAYER_OVERHEAD_S;
+
+  return {
+    fillFraction: volumeMm3 > 0 ? extrudedMm3 / volumeMm3 : 0,
+    extrudedCm3: extrudedMm3 / 1000,
+    massG,
+    filamentM,
+    hours: seconds / 3600,
+    cost: (massG / 1000) * job.filamentPricePerKg,
+    layers,
+  };
+}
+
 const PLA_DENSITY_G_CM3 = 1.24;
-/** Terrain models are mostly base slab + thin shell; ~35% of solid is typical
- *  for 15% infill with two perimeters. Approximate, and labelled as such. */
-const TYPICAL_FILL = 0.35;
+
+/**
+ * Fraction of a layer's time actually spent extruding.
+ *
+ * The rest goes on acceleration, travel and retraction. Terrain is one long
+ * sparse contour after another, so it fares worse than a solid block.
+ */
+const FLOW_EFFICIENCY = 0.55;
+/** Fixed cost per layer for the Z move and the first travel. */
+const LAYER_OVERHEAD_S = 1.2;
 
 export function analysePrint(
   frame: ModelFrame,
   report: MeshReport,
   print: PrintSettings,
   bedMm = 256,
+  job: JobSettings = DEFAULT_JOB,
 ): PrintAnalysis {
   const minWallMm = print.nozzleMm * print.minPerimeters;
   const minFeatureM = minWallMm / frame.mmPerMeter;
@@ -81,7 +161,20 @@ export function analysePrint(
     warnings.push({
       level: 'error', code: 'oversize',
       message: `${longest.toFixed(0)} mm exceeds a ${bedMm} mm bed. Reduce the size, ` +
-        `or split into tiles once multi-part tiling lands.`,
+        `or split it into interlocking tiles.`,
+    });
+  }
+
+  const estimate = estimateJob(
+    report.volumeMm3, report.surfaceAreaMm2,
+    frame.baseThicknessMm + reliefMm, print, job,
+  );
+
+  if (estimate.hours > 24) {
+    warnings.push({
+      level: 'warn', code: 'long-print',
+      message: `Roughly ${estimate.hours.toFixed(0)} hours of printing. Consider a smaller ` +
+        `model, a coarser layer height, or splitting it into tiles to print in batches.`,
     });
   }
 
@@ -93,7 +186,8 @@ export function analysePrint(
     footprintMm: [frame.widthMm, frame.heightMm],
     volumeCm3,
     massSolidG: volumeCm3 * PLA_DENSITY_G_CM3,
-    massTypicalG: volumeCm3 * PLA_DENSITY_G_CM3 * TYPICAL_FILL,
+    massTypicalG: estimate.massG,
+    job: estimate,
     warnings,
   };
 }

@@ -25,6 +25,10 @@ export interface LayerFlags {
   railways: boolean;
   /** Runways, taxiways and aprons. */
   aeroways: boolean;
+  /** Parks, woods and other green space. */
+  green: boolean;
+  /** Engraved contour lines on the land. */
+  contours: boolean;
   label: boolean;
 }
 
@@ -86,6 +90,19 @@ export interface SurfaceSettings {
   railDepthMm: number;
   /** Depth of paved airport surfaces, which are areas rather than channels. */
   pavedDepthMm: number;
+  /** Depth of parks and woods. Shallow, so it reads as texture not a hole. */
+  greenDepthMm: number;
+  /**
+   * How far a road or railway crossing water rides above it, in printed mm.
+   *
+   * A real bridge deck with a gap beneath would be a sub-millimetre span and
+   * would snap, so crossings are causeways. 0 leaves them out.
+   */
+  bridgeClearanceMm: number;
+  /** Contour spacing in real metres. 0 turns contours off. */
+  contourIntervalM: number;
+  contourDepthMm: number;
+  contourWidthMm: number;
 }
 
 export interface SourceSettings {
@@ -108,8 +125,10 @@ export interface ModelSpec {
   print: PrintSettings;
   sources: SourceSettings;
   surface: SurfaceSettings;
-  /** Free text engraved on the base rim once the label layer lands. */
+  /** Title on the nameplate. Also names the exported file. */
   label?: string;
+  /** Second line on the nameplate. Defaults to the centre coordinates. */
+  labelSubtitle?: string;
   /**
    * Caps how deep water is allowed to go, in metres below zero. null leaves the
    * source bathymetry alone.
@@ -129,7 +148,7 @@ export const DEFAULT_SPEC: Omit<ModelSpec, 'bbox'> = {
   resolution: 192,
   layers: {
     terrain: true, buildings: false, water: false, roads: false,
-    railways: false, aeroways: false, label: false,
+    railways: false, aeroways: false, green: false, contours: false, label: false,
   },
   print: {
     sizeMm: 150,
@@ -154,6 +173,11 @@ export const DEFAULT_SPEC: Omit<ModelSpec, 'bbox'> = {
     maxRoadRank: 5,
     railDepthMm: 0.7,
     pavedDepthMm: 0.25,
+    greenDepthMm: 0.2,
+    bridgeClearanceMm: 0.4,
+    contourIntervalM: 0,
+    contourDepthMm: 0.3,
+    contourWidthMm: 0.6,
   },
   waterDepthM: null,
 };

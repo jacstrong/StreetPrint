@@ -152,6 +152,16 @@ const AEROWAY_CLASSES: Record<string, number> = {
 };
 const AEROWAY_FILTER = Object.keys(AEROWAY_CLASSES).join('|');
 
+/**
+ * Green space, as a single filter. Parks and woods are the last large blank
+ * areas on a city model once buildings, water and roads are in.
+ */
+const GREEN_TAGS: Array<[string, string[]]> = [
+  ['leisure', ['park', 'garden', 'recreation_ground', 'golf_course', 'pitch', 'common']],
+  ['landuse', ['grass', 'forest', 'meadow', 'village_green', 'cemetery', 'orchard', 'allotments']],
+  ['natural', ['wood', 'scrub', 'grassland', 'heath']],
+];
+
 /** Typical width of one traffic lane, for deriving width from a lane count. */
 const LANE_WIDTH_M = 3.2;
 
@@ -189,6 +199,10 @@ export class OverpassSource implements OsmSource {
         `way["waterway"~"^(${WATERWAY_FILTER})$"](${bb});` +
         `way["aeroway"~"^(${AEROWAY_FILTER}|apron)$"](${bb});` +
         `relation["aeroway"="apron"]["type"="multipolygon"](${bb});` +
+        GREEN_TAGS.map(([key, values]) =>
+          `way["${key}"~"^(${values.join('|')})$"](${bb});` +
+          `relation["${key}"~"^(${values.join('|')})$"]["type"="multipolygon"](${bb});`).join('') +
+        `way["building:part"](${bb});` +
       `);out tags geom;`;
 
     opts.onProgress?.(0, 1);
@@ -202,6 +216,8 @@ export class OverpassSource implements OsmSource {
     const railways: LineFeature[] = [];
     const aeroways: LineFeature[] = [];
     const pavedAreas: WaterFeature[] = [];
+    const greenAreas: WaterFeature[] = [];
+    const buildingParts: BuildingFeature[] = [];
 
     const asArea = (el: OverpassElement, tags: Record<string, string>) => {
       const f = el.type === 'way' ? fromWay(el) : fromRelation(el);
@@ -233,6 +249,10 @@ export class OverpassSource implements OsmSource {
           if (line) aeroways.push(line);
         }
 
+      } else if (tags['building:part'] && tags['building:part'] !== 'no') {
+        const b = el.type === 'way' ? fromWay(el) : fromRelation(el);
+        if (b) buildingParts.push(b);
+
       } else if (tags.building) {
         const b = el.type === 'way' ? fromWay(el) : fromRelation(el);
         if (b) buildings.push(b);
@@ -240,6 +260,10 @@ export class OverpassSource implements OsmSource {
       } else if (isWater(tags)) {
         const w = el.type === 'way' ? fromWay(el) : fromRelation(el);
         if (w) water.push({ ring: w.ring, holes: w.holes, kind: waterKind(tags), name: w.name });
+
+      } else if (greenKind(tags)) {
+        const area = asArea(el, tags);
+        if (area) greenAreas.push({ ...area, kind: greenKind(tags)! });
 
       } else if (tags.waterway && WATERWAY_CLASSES[tags.waterway] !== undefined) {
         // A closed waterway is the bank of a wide one, so treat it as an area.
@@ -254,7 +278,8 @@ export class OverpassSource implements OsmSource {
     }
 
     return {
-      buildings, water, waterways, roads, railways, aeroways, pavedAreas,
+      buildings, buildingParts, water, waterways, roads, railways,
+      aeroways, pavedAreas, greenAreas,
       bbox, fetchedAt: Date.now(),
     };
   }
@@ -529,6 +554,14 @@ function parseNumber(raw: string | undefined): number | null {
 
 /** Guards against typos like `height=1000` on a corner shop. */
 const clampHeight = (m: number) => Math.max(1.5, Math.min(830, m));
+
+function greenKind(tags: Record<string, string>): string | null {
+  for (const [key, values] of GREEN_TAGS) {
+    const v = tags[key];
+    if (v && values.includes(v)) return v;
+  }
+  return null;
+}
 
 function isClosed(el: OverpassElement): boolean {
   const g = el.geometry;

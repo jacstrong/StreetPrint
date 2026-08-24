@@ -5,8 +5,9 @@ import { CachedOsmSource, cacheKey, snapBBox, subsetFeatures, type FeatureStore 
 import type { OsmFeatures, OsmSource } from './types.ts';
 
 const empty = (bbox: BBox): OsmFeatures => ({
-  buildings: [], water: [], waterways: [], roads: [], railways: [],
-  aeroways: [], pavedAreas: [], bbox, fetchedAt: Date.now(),
+  buildings: [], buildingParts: [], water: [], waterways: [], roads: [],
+  railways: [], aeroways: [], pavedAreas: [], greenAreas: [],
+  bbox, fetchedAt: Date.now(),
 });
 
 /** Upstream stub that counts calls and can be told to fail. */
@@ -166,7 +167,7 @@ test('a snapped superset is narrowed back to what was asked for', () => {
     roads: [{ line: [[7, 7], [9, 9]], widthM: 8, kind: 'residential', rank: 5, widthSource: 'default' }],
     waterways: [{ line: [[0.2, 0.2], [2, 2]], widthM: 8, kind: 'canal', widthSource: 'default' }],
     railways: [{ line: [[8, 1], [9, 2]], widthM: 6, kind: 'rail', widthSource: 'default' }],
-    aeroways: [], pavedAreas: [],
+    aeroways: [], pavedAreas: [], buildingParts: [], greenAreas: [],
   };
 
   const near = subsetFeatures(wide, { west: 0, south: 0, east: 3, north: 3 });

@@ -18,14 +18,15 @@ export const ROAD = 2;
 export const SIDE = 3;
 export const RAIL = 4;
 export const PAVED = 5;
+export const GREEN = 6;
 
 /** Classes that get their own colour and their own inlay solid. */
-export const SURFACE_CLASSES = [WATER, ROAD, RAIL, PAVED] as const;
+export const SURFACE_CLASSES = [WATER, GREEN, ROAD, RAIL, PAVED] as const;
 export type SurfaceClass = typeof SURFACE_CLASSES[number];
 
 export const CLASS_NAMES: Record<number, string> = {
   [LAND]: 'land', [WATER]: 'water', [ROAD]: 'roads',
-  [SIDE]: 'side', [RAIL]: 'rail', [PAVED]: 'paved',
+  [SIDE]: 'side', [RAIL]: 'rail', [PAVED]: 'paved', [GREEN]: 'green',
 };
 
 export interface WaterInput {
@@ -50,11 +51,13 @@ export interface SurfaceInput {
   pavedLines: RoadInput[];
   /** Aprons and other paved airport areas. */
   pavedAreas: WaterInput[];
+  /** Parks, woods and other green space. */
+  greenAreas: WaterInput[];
 }
 
 export const EMPTY_SURFACE_INPUT: SurfaceInput = {
   waterAreas: [], waterLines: [], roads: [], railways: [],
-  pavedLines: [], pavedAreas: [],
+  pavedLines: [], pavedAreas: [], greenAreas: [],
 };
 
 export interface SurfaceSettings {
@@ -74,6 +77,20 @@ export interface SurfaceSettings {
   railDepthMm: number;
   /** Depth of paved airport surfaces. Shallow: they are areas, not channels. */
   pavedDepthMm: number;
+  /** Depth of green space. Shallow, to read as a texture rather than a hole. */
+  greenDepthMm: number;
+  /**
+   * How far a road or railway crossing water rides above the water surface.
+   *
+   * A real bridge deck with a gap under it would be a sub-millimetre span at
+   * these scales and would snap. A causeway is the honest representation.
+   * 0 leaves crossings out entirely.
+   */
+  bridgeClearanceMm: number;
+  /** Vertical spacing of contour lines, in real metres. 0 disables them. */
+  contourIntervalM: number;
+  contourDepthMm: number;
+  contourWidthMm: number;
 }
 
 export interface SurfaceStats {
@@ -81,6 +98,9 @@ export interface SurfaceStats {
   roadCells: number;
   railCells: number;
   pavedCells: number;
+  greenCells: number;
+  bridgeCells: number;
+  contourCells: number;
   totalCells: number;
   waterPolygons: number;
   roadSegments: number;
@@ -131,7 +151,8 @@ export function applySurfaceLayers(
   const cellMm = scale.widthMm / (W - 1);
 
   const stats: SurfaceStats = {
-    waterCells: 0, roadCells: 0, railCells: 0, pavedCells: 0, totalCells: cells,
+    waterCells: 0, roadCells: 0, railCells: 0, pavedCells: 0,
+    greenCells: 0, bridgeCells: 0, contourCells: 0, totalCells: cells,
     waterPolygons: input.waterAreas.length, roadSegments: 0, railSegments: 0,
     seaLevelUsed: false, cellMm, effectiveMinRoadMm: settings.minRoadWidthMm,
   };
@@ -207,9 +228,17 @@ export function applySurfaceLayers(
 
   stats.effectiveMinRoadMm = Math.max(settings.minRoadWidthMm, 2 * cellMetres * scale.mmPerMeter);
 
-  // --- Paved areas first, then rail, then roads. Later layers win where they
-  //     overlap, which puts a level crossing on the road rather than the track
-  //     and keeps a taxiway from cutting through the apron it sits on.
+  // --- Contours go in first so anything else cuts across them, which is how a
+  //     printed map reads: the terrain is contoured, and the map sits on it.
+  if (settings.contourIntervalM > 0 && settings.contourDepthMm > 0) {
+    carveContours(grid, data, reference, waterMask, classes, stats, settings, vertical, cellMm);
+  }
+
+  // --- Green space, then paved, then rail, then roads. Later layers win where
+  //     they overlap, which puts a level crossing on the road rather than the
+  //     track and keeps a path from cutting through the park it crosses.
+  carve(input.greenAreas.length > 0 ? areaCoverage(grid, input.greenAreas) : null,
+    GREEN, settings.greenDepthMm);
   carve(input.pavedAreas.length > 0 ? areaCoverage(grid, input.pavedAreas) : null,
     PAVED, settings.pavedDepthMm);
   carve(strokeOrNull(input.pavedLines), PAVED, settings.pavedDepthMm);
@@ -225,9 +254,26 @@ export function applySurfaceLayers(
   function carve(coverage: Float32Array | null, cls: number, depthMm: number): void {
     if (!coverage || depthMm <= 0) return;
     const depthM = depthMm * vertical;
+    const clearanceM = settings.bridgeClearanceMm * vertical;
+    const spans = (cls === ROAD || cls === RAIL) && settings.bridgeClearanceMm > 0;
+
     for (let i = 0; i < cells; i++) {
       if (coverage[i] <= 0) continue;
-      if (waterMask[i]) continue;              // bridges are not worth the complexity
+
+      if (waterMask[i]) {
+        // A crossing carries on over the water as a causeway riding just above
+        // it. A real deck with a gap beneath would be a sub-millimetre span at
+        // print scale and would snap off.
+        if (!spans || coverage[i] <= 0.5) continue;
+        data[i] = waterLevel[i] + clearanceM;
+        reference[i] = data[i];
+        classes[i] = cls;
+        stats.bridgeCells++;
+        stats.waterCells--;
+        if (cls === ROAD) stats.roadCells++; else stats.railCells++;
+        continue;
+      }
+
       // Successive layers cut from the same reference, so a road crossing a
       // taxiway does not end up twice as deep as either.
       data[i] = reference[i] - depthM * coverage[i];
@@ -235,9 +281,11 @@ export function applySurfaceLayers(
         if (classes[i] === ROAD) stats.roadCells--;
         else if (classes[i] === RAIL) stats.railCells--;
         else if (classes[i] === PAVED) stats.pavedCells--;
+        else if (classes[i] === GREEN) stats.greenCells--;
         classes[i] = cls;
         if (cls === ROAD) stats.roadCells++;
         else if (cls === RAIL) stats.railCells++;
+        else if (cls === GREEN) stats.greenCells++;
         else stats.pavedCells++;
       }
     }
@@ -279,6 +327,56 @@ function areaCoverage(grid: HeightGrid, areas: WaterInput[]): Float32Array {
     for (const i of rasterisePolygon(grid, area)) coverage[i] = 1;
   }
   return coverage;
+}
+
+/**
+ * Engraves contour lines into the land.
+ *
+ * Width is held constant *in plan* rather than in elevation, which is the whole
+ * trick: a fixed elevation band would come out hair-thin on a cliff and cover
+ * whole hillsides where the ground is nearly flat. Dividing by the local
+ * gradient converts an elevation difference into a horizontal distance, so every
+ * contour prints the same width however steep the slope.
+ *
+ * Flat ground has no gradient and so gets no contours, which is correct.
+ */
+function carveContours(
+  grid: HeightGrid, data: Float32Array, reference: Float32Array,
+  waterMask: Uint8Array, classes: Uint8Array, stats: SurfaceStats,
+  settings: SurfaceSettings, vertical: number, cellMm: number,
+): void {
+  const { width: W, height: H } = grid;
+  const interval = settings.contourIntervalM;
+  const halfWidthMm = settings.contourWidthMm / 2;
+  const depthM = settings.contourDepthMm * vertical;
+  const feather = Math.max(0.15, halfWidthMm * 0.5);
+
+  for (let j = 0; j < H; j++) {
+    for (let i = 0; i < W; i++) {
+      const k = j * W + i;
+      if (waterMask[k]) continue;
+
+      const z = grid.data[k];
+      // Elevation difference to the nearest contour, in metres.
+      const above = z - Math.floor(z / interval) * interval;
+      const dz = Math.min(above, interval - above);
+
+      // Local slope in metres per cell, then metres per printed millimetre.
+      const dx = grid.data[j * W + Math.min(W - 1, i + 1)] - grid.data[j * W + Math.max(0, i - 1)];
+      const dy = grid.data[Math.min(H - 1, j + 1) * W + i] - grid.data[Math.max(0, j - 1) * W + i];
+      const perCell = Math.hypot(dx, dy) / 2;
+      if (perCell < 1e-9) continue;
+      const perMm = perCell / cellMm;
+
+      const distanceMm = dz / perMm;
+      const coverage = Math.max(0, Math.min(1, (halfWidthMm - distanceMm) / feather));
+      if (coverage <= 0) continue;
+
+      data[k] = reference[k] - depthM * coverage;
+      if (coverage > 0.5) stats.contourCells++;
+      void classes;
+    }
+  }
 }
 
 /* ---- Raster helpers ---- */

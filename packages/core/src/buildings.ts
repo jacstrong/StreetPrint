@@ -410,3 +410,92 @@ function scaleAboutCentroid(ring: Pt[], factor: number): Pt[] {
   cx /= ring.length; cy /= ring.length;
   return ring.map(([x, y]) => [cx + (x - cx) * factor, cy + (y - cy) * factor] as Pt);
 }
+
+
+/**
+ * Replaces a building outline with its `building:part` pieces where they exist.
+ *
+ * OSM models a tower with setbacks as a plain outline tagged with the full
+ * height, plus `building:part` polygons carrying the real massing. Drawn
+ * together the outline wins, because it is the tallest thing there, and the
+ * Empire State Building prints as a box.
+ *
+ * Parts are matched to their parent by containment rather than by relation
+ * membership: `type=building` relations exist but are far from universal, while
+ * a part is always drawn inside the outline it refines.
+ *
+ * The outline is only dropped when its parts actually cover it. A single small
+ * part on a large building -- an entrance canopy, say -- would otherwise delete
+ * the building and leave a hole in the street.
+ */
+export function resolveBuildingParts(
+  buildings: BuildingInput[], parts: BuildingInput[], minCoverage = 0.5,
+): { buildings: BuildingInput[]; replaced: number; orphanParts: number } {
+  if (parts.length === 0) return { buildings, replaced: 0, orphanParts: 0 };
+
+  const outlines = buildings.map((b) => ({
+    building: b,
+    area: Math.abs(ringArea(b.ring)),
+    parts: [] as BuildingInput[],
+    partArea: 0,
+  }));
+
+  let orphanParts = 0;
+  for (const part of parts) {
+    const centre = ringCentroid(part.ring);
+    // Smallest containing outline, so a part inside a courtyard building goes to
+    // the building rather than to whatever larger polygon also encloses it.
+    let best: typeof outlines[number] | null = null;
+    for (const o of outlines) {
+      if (!pointInRing(centre, o.building.ring)) continue;
+      if (!best || o.area < best.area) best = o;
+    }
+    if (!best) { orphanParts++; continue; }
+    best.parts.push(part);
+    best.partArea += Math.abs(ringArea(part.ring));
+  }
+
+  const out: BuildingInput[] = [];
+  let replaced = 0;
+  for (const o of outlines) {
+    if (o.parts.length > 0 && o.area > 0 && o.partArea / o.area >= minCoverage) {
+      // Parts inherit the parent's identity where they carry none of their own.
+      for (const part of o.parts) {
+        out.push({ ...part, kind: part.kind ?? o.building.kind, name: part.name ?? o.building.name });
+      }
+      replaced++;
+    } else {
+      out.push(o.building);
+    }
+  }
+  return { buildings: out, replaced, orphanParts };
+}
+
+/** Shoelace area of a lon/lat ring, in squared degrees. Sign carries winding. */
+function ringArea(ring: number[][]): number {
+  let sum = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    sum += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+  }
+  return sum / 2;
+}
+
+function ringCentroid(ring: number[][]): [number, number] {
+  let x = 0, y = 0;
+  for (const p of ring) { x += p[0]; y += p[1]; }
+  return [x / ring.length, y / ring.length];
+}
+
+/** Ray casting, counting crossings to the right of the point. */
+function pointInRing(point: [number, number], ring: number[][]): boolean {
+  const [px, py] = point;
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}

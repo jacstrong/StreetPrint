@@ -13,19 +13,21 @@ const RAMP: Array<[number, string]> = [
 ];
 
 /** Matches the LAND / WATER / ROAD / SIDE / RAIL / PAVED constants from core. */
-const CLASS_LAND = 0, CLASS_WATER = 1, CLASS_ROAD = 2, CLASS_RAIL = 4, CLASS_PAVED = 5;
+const CLASS_LAND = 0, CLASS_WATER = 1, CLASS_ROAD = 2;
+const CLASS_RAIL = 4, CLASS_PAVED = 5, CLASS_GREEN = 6;
 
 const WATER_SHALLOW = new THREE.Color('#3b7ea8');
 const WATER_DEEP = new THREE.Color('#1d4f72');
 const ROAD_COLOUR = new THREE.Color('#4a4a4f');
 const RAIL_COLOUR = new THREE.Color('#8a5a3c');
 const PAVED_COLOUR = new THREE.Color('#9a9a94');
+const GREEN_COLOUR = new THREE.Color('#3f7038');
 const SIDE_COLOUR = new THREE.Color('#6b6257');
 
 /** Inlay parts reuse the class colours so multi-material output reads at a glance. */
 const PART_COLOURS: Record<string, number> = {
   buildings: 0xd8d3c8, water: 0x3b7ea8, roads: 0x4a4a4f,
-  rail: 0x8a5a3c, paved: 0x9a9a94,
+  rail: 0x8a5a3c, paved: 0x9a9a94, green: 0x3f7038, label: 0x2b2b2b,
 };
 
 const STOPS = RAMP.map(([t, hex]) => ({ t, c: new THREE.Color(hex) }));
@@ -183,6 +185,8 @@ export function Preview({ geometry, wireframe }: Props) {
             scratch.copy(RAIL_COLOUR);
           } else if (cls === CLASS_PAVED) {
             scratch.copy(PAVED_COLOUR);
+          } else if (cls === CLASS_GREEN) {
+            scratch.copy(GREEN_COLOUR);
           } else if (cls === CLASS_LAND) {
             rampColour((z - landFloor) / landSpan, scratch);
           } else {

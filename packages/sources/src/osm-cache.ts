@@ -30,7 +30,7 @@ import type { FetchOptions, OsmFeatures, OsmSource } from './types.ts';
  * warm cache, with nothing in the UI to suggest why. A stale schema has to look
  * like a miss, not like an empty result.
  */
-const SCHEMA = 2;
+const SCHEMA = 3;
 
 /** Cache entries older than this are refetched. OSM moves slowly. */
 const TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -208,6 +208,8 @@ export function subsetFeatures(features: OsmFeatures, bbox: BBox): OsmFeatures {
   return {
     ...features,
     buildings: features.buildings.filter((b) => overlaps(b.ring)),
+    buildingParts: features.buildingParts.filter((b) => overlaps(b.ring)),
+    greenAreas: features.greenAreas.filter((a) => overlaps(a.ring)),
     water: features.water.filter((w) => overlaps(w.ring)),
     pavedAreas: features.pavedAreas.filter((a) => overlaps(a.ring)),
     waterways: features.waterways.filter((w) => overlaps(w.line)),

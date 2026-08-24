@@ -7,6 +7,8 @@ export * from './roofs.ts';
 export * from './surface.ts';
 export * from './inlay.ts';
 export * from './tiling.ts';
+export * from './strokefont.ts';
+export * from './label.ts';
 export * from './validate.ts';
 export * from './printability.ts';
 export * from './export/stl.ts';

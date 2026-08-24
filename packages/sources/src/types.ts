@@ -88,6 +88,11 @@ export interface LineFeature {
 /** Everything one Overpass round trip returns. */
 export interface OsmFeatures {
   buildings: BuildingFeature[];
+  /**
+   * `building:part` polygons, which carry the setbacks on towers that a single
+   * outline flattens into a box.
+   */
+  buildingParts: BuildingFeature[];
   /** Closed water: lakes, reservoirs, wide rivers drawn as polygons. */
   water: WaterFeature[];
   /** Water drawn as a centreline: canals, streams, ditches. */
@@ -98,6 +103,8 @@ export interface OsmFeatures {
   aeroways: LineFeature[];
   /** Aprons and other paved airport areas. */
   pavedAreas: WaterFeature[];
+  /** Parks, woods, grass and other green space. */
+  greenAreas: WaterFeature[];
   /** Bbox actually fetched, which is a superset of the one requested. */
   bbox: BBox;
   fetchedAt: number;

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_SPEC } from '@street-print/spec';
 import {
-  applySurfaceLayers, EMPTY_SURFACE_INPUT, LAND, WATER, ROAD, RAIL, metresPerCell,
+  applySurfaceLayers, EMPTY_SURFACE_INPUT, LAND, WATER, ROAD, RAIL, GREEN, metresPerCell,
 } from './surface.ts';
 import { buildTerrainSolid, type HeightGrid } from './terrain.ts';
 import { validateMesh, isPrintable } from './validate.ts';
@@ -29,6 +29,8 @@ const scaleOf = (g: HeightGrid) => {
 const settings = {
   seaLevelM: 0, waterDropMm: 1, waveAmplitudeMm: 0.2, waveSpacingMm: 3,
   roadDepthMm: 0.5, minRoadWidthMm: 1, railDepthMm: 0.7, pavedDepthMm: 0.25,
+  greenDepthMm: 0.2, bridgeClearanceMm: 0.4,
+  contourIntervalM: 0, contourDepthMm: 0.3, contourWidthMm: 0.6,
 };
 
 /** Convenience so each test only names the layers it cares about. */
@@ -131,12 +133,13 @@ test('roads carve grooves of the requested depth', () => {
     `groove was ${depthMm.toFixed(3)} mm, expected ${settings.roadDepthMm}`);
 });
 
-test('roads are not carved through water', () => {
+test('with bridges off, a road stops at the water', () => {
   const g = coastGrid();
-  // A road crossing the whole width, so it would cut the sea if unguarded.
   const road = { line: [at(0.02, 0.5), at(0.98, 0.5)], widthM: 40 };
-  const withRoad = applySurfaceLayers(g, scaleOf(g), layers({ roads: [road] }), settings);
-  const noRoad = applySurfaceLayers(g, scaleOf(g), layers(), settings);
+  const withRoad = applySurfaceLayers(g, scaleOf(g), layers({ roads: [road] }),
+    { ...settings, bridgeClearanceMm: 0 });
+  const noRoad = applySurfaceLayers(g, scaleOf(g), layers(),
+    { ...settings, bridgeClearanceMm: 0 });
 
   const row = Math.floor(H / 2);
   for (let x = 0; x < W / 4; x++) {
@@ -144,6 +147,85 @@ test('roads are not carved through water', () => {
     assert.equal(withRoad.classes[i], WATER, 'water wins over road');
     assert.equal(withRoad.grid.data[i], noRoad.grid.data[i], 'water surface must be untouched');
   }
+});
+
+test('with bridges on, a road carries across the water', () => {
+  const g = coastGrid();
+  const scale = scaleOf(g);
+  const road = { line: [at(0.02, 0.5), at(0.98, 0.5)], widthM: 40 };
+  const r = applySurfaceLayers(g, scale, layers({ roads: [road] }),
+    { ...settings, bridgeClearanceMm: 0.5 });
+
+  const row = Math.floor(H / 2);
+  const crossing: number[] = [];
+  for (let x = 2; x < W / 4; x++) if (r.classes[row * W + x] === ROAD) crossing.push(row * W + x);
+  assert.ok(crossing.length > 5, `expected a crossing over the sea, got ${crossing.length} cells`);
+  assert.ok(r.stats.bridgeCells > 0);
+
+  // The deck rides above the water it spans, and stays level.
+  const deck = crossing.map((i) => r.grid.data[i]);
+  const water = r.grid.data[(row + 6) * W + 4];      // open water away from the road
+  assert.ok(Math.min(...deck) > water, 'the deck must sit above the water surface');
+  assert.ok(Math.max(...deck) - Math.min(...deck) < 1e-6, 'the deck should be level');
+
+  const clearanceMm = (deck[0] - 0) * scale.mmPerMeter * scale.zExaggeration;
+  assert.ok(Math.abs(clearanceMm - 0.5) < 0.02, `clearance was ${clearanceMm.toFixed(3)} mm`);
+});
+
+test('contours are engraved at constant width whatever the slope', () => {
+  // Two ramps side by side, one four times as steep as the other.
+  const data = new Float32Array(W * H);
+  for (let j = 0; j < H; j++) {
+    for (let i = 0; i < W; i++) {
+      data[j * W + i] = i < W / 2 ? 100 + i * 2 : 100 + (W / 2) * 2 + (i - W / 2) * 8;
+    }
+  }
+  const g: HeightGrid = { width: W, height: H, data, minM: 100, maxM: data[W - 1], bbox };
+  const r = applySurfaceLayers(g, scaleOf(g), layers(), {
+    ...settings, seaLevelM: null,
+    contourIntervalM: 20, contourDepthMm: 0.3, contourWidthMm: 0.8,
+  });
+
+  const row = Math.floor(H / 2);
+  const cut = (from: number, to: number) => {
+    let n = 0;
+    for (let x = from; x < to; x++) if (r.grid.data[row * W + x] < g.data[row * W + x] - 1e-9) n++;
+    return n;
+  };
+  const gentle = cut(2, W / 2 - 2);
+  const steep = cut(W / 2 + 2, W - 2);
+  assert.ok(gentle > 0 && steep > 0, `expected contours on both ramps, got ${gentle} and ${steep}`);
+
+  // The steep side climbs four times as fast, so it crosses four times as many
+  // contours -- but each engraved line should be about the same width in plan.
+  const gentleLines = Math.round(((W / 2) * 2) / 20);
+  const steepLines = Math.round(((W / 2) * 8) / 20);
+  const gentleWidth = gentle / gentleLines;
+  const steepWidth = steep / steepLines;
+  assert.ok(Math.abs(gentleWidth - steepWidth) / gentleWidth < 0.5,
+    `line widths diverge: ${gentleWidth.toFixed(2)} vs ${steepWidth.toFixed(2)} cells`);
+});
+
+test('flat ground gets no contours', () => {
+  const g: HeightGrid = {
+    width: W, height: H, data: new Float32Array(W * H).fill(200),
+    minM: 200, maxM: 200, bbox,
+  };
+  const r = applySurfaceLayers(g, scaleOf(g), layers(), {
+    ...settings, seaLevelM: null, contourIntervalM: 20,
+  });
+  assert.equal(r.stats.contourCells, 0);
+});
+
+test('green space is carved and classed', () => {
+  const g = coastGrid();
+  const park = { ring: [at(0.5, 0.3), at(0.8, 0.3), at(0.8, 0.7), at(0.5, 0.7)] };
+  const r = applySurfaceLayers(g, scaleOf(g), layers({ greenAreas: [park] }), settings);
+  assert.ok(r.stats.greenCells > 50, `expected a park, got ${r.stats.greenCells} cells`);
+  const row = Math.floor(H / 2);
+  const inside = row * W + Math.floor(W * 0.65);
+  assert.equal(r.classes[inside], GREEN);
+  assert.ok(r.grid.data[inside] < g.data[inside], 'the park should be recessed');
 });
 
 test('a carved grid still builds a printable solid', () => {
