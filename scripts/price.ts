@@ -22,6 +22,13 @@ const overture = await fetchOvertureBuildings(bbox, {
   onProgress: (m) => console.log(`  overture: ${m}`),
 });
 
+if (osm) {
+  console.log(`\nother OSM features here`);
+  console.log(`  railways  ${osm.railways.length} (${osm.railways.map((r) => r.kind).filter((v, i, a) => a.indexOf(v) === i).join(', ') || 'none'})`);
+  console.log(`  waterways ${osm.waterways.length} (${osm.waterways.map((w) => w.kind).filter((v, i, a) => a.indexOf(v) === i).join(', ') || 'none'})`);
+  console.log(`  aeroways  ${osm.aeroways.length} lines, ${osm.pavedAreas.length} areas`);
+}
+
 console.log(`\nfootprint coverage`);
 console.log(`  OSM       ${(osm?.buildings.length ?? 0).toString().padStart(5)}`);
 console.log(`  Overture  ${overture.buildings.length.toString().padStart(5)}  (cell ${overture.bbox.west.toFixed(2)},${overture.bbox.south.toFixed(2)} to ${overture.bbox.east.toFixed(2)},${overture.bbox.north.toFixed(2)})`);
@@ -37,7 +44,10 @@ for (const [label, buildings] of [
   const spec = makeSpec(bbox, {
     label: `Price Utah (${label})`,
     resolution: 384,
-    layers: { terrain: true, buildings: true, water: true, roads: true, label: false },
+    layers: {
+      terrain: true, buildings: true, water: true, roads: true,
+      railways: true, aeroways: true, label: false,
+    },
     print: { ...DEFAULT_SPEC.print, sizeMm: 180, zExaggeration: 1.5 },
   });
   const r = await buildModel(spec, {
@@ -49,6 +59,12 @@ for (const [label, buildings] of [
     console.log(`  placed        ${b.placed.toLocaleString()} of ${b.input.toLocaleString()}`);
     console.log(`  roofs         ${Object.entries(b.roofs).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(', ')}`);
     console.log(`  tallest       ${b.tallestM.toFixed(1)} m`);
+  }
+  if (r.surface) {
+    const s2 = r.surface;
+    const pct = (n: number) => ((n / s2.totalCells) * 100).toFixed(1);
+    console.log(`  surface       water ${pct(s2.waterCells)}%  roads ${pct(s2.roadCells)}%  rail ${pct(s2.railCells)}%  paved ${pct(s2.pavedCells)}%`);
+    console.log(`                ${s2.roadSegments.toLocaleString()} road segments, ${s2.railSegments.toLocaleString()} rail segments`);
   }
   for (const part of r.parts) {
     console.log(`  part ${part.name.padEnd(10)} ${part.report.triangles.toLocaleString().padStart(9)} tris | PRINTABLE=${isPrintable(part.report)}`);

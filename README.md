@@ -3,9 +3,9 @@
 Turn any patch of the world into a 3D-printable model. Pick an area on a map,
 see the solid in your browser, download a print-ready 3MF or STL.
 
-Terrain, water, roads and buildings all work today, with pitched roofs and
-optional Overture footprints. Base labels are designed for but not yet
-implemented.
+Terrain, water, roads, railways, airports and buildings all work today, with
+pitched roofs, optional Overture footprints, and optional multi-material output.
+Base labels are designed for but not yet implemented.
 
 **See [DESIGN.md](DESIGN.md) for the architecture, the decisions behind it, and
 the traps worth knowing about before changing anything.**
@@ -19,6 +19,7 @@ pnpm test       # geometry + data-cleaning tests
 pnpm demo       # terrain end-to-end against live data, writes to out/
 pnpm buildings  # city models end-to-end, writes to out/
 pnpm price      # OSM vs Overture coverage, side by side
+pnpm multicolor # single vs multi-material output, side by side
 ```
 
 ## How it is put together
@@ -73,8 +74,11 @@ Short version — the long version, with the reasoning, is in [DESIGN.md](DESIGN
 - **Most buildings have no height, and none have a roof shape.** Only ~14% carry
   an explicit `height` even downtown, and Price had no `roof:shape` at all, so
   both are inferred from type and footprint size.
-- **Water and roads are carved into the heightfield**, not added as solids, so
-  the model stays one watertight mesh with no CSG.
+- **Map layers are carved into the heightfield**, not added as solids, so the
+  model stays one watertight mesh with no CSG. Turn on multi-material and each
+  recess also gets a matching coloured solid to fill it.
+- **Most map features are centrelines, not areas.** Price's railway, canals and
+  streams are all lines, so they are buffered to a width before rasterising.
 - **Overpass is free infrastructure.** One combined request per rebuild, snapped
   to a grid, cached persistently, throttled, and cut off by a breaker after
   repeated failures. See [DESIGN.md](DESIGN.md#5-staying-welcome-on-overpass).

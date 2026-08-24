@@ -1,7 +1,8 @@
 import type { BBox } from '@street-print/spec';
 import type { RoofShape } from '@street-print/core';
 import type {
-  BuildingFeature, FetchOptions, OsmFeatures, OsmSource, RoadFeature, WaterFeature,
+  BuildingFeature, FetchOptions, LineFeature, OsmFeatures, OsmSource,
+  RoadFeature, WaterFeature,
 } from './types.ts';
 
 /**
@@ -122,6 +123,35 @@ const ROAD_CLASSES: Record<string, { rank: number; widthM: number }> = {
 
 const ROAD_FILTER = Object.keys(ROAD_CLASSES).join('|');
 
+/**
+ * Railway corridors worth drawing, with typical corridor widths in metres.
+ *
+ * A single standard-gauge track occupies far more than its 1.435 m gauge once
+ * ballast and clearance are counted, so these are corridor widths rather than
+ * track widths. Yards and sidings are narrower per track but there are more of
+ * them; `tracks` refines it where mapped.
+ */
+const RAIL_CLASSES: Record<string, number> = {
+  rail: 6, light_rail: 5, tram: 4, narrow_gauge: 4,
+  subway: 5, preserved: 5, funicular: 4, monorail: 4,
+};
+const RAIL_FILTER = Object.keys(RAIL_CLASSES).join('|');
+/** Sidings and yard tracks: same gauge, much less clearance around them. */
+const RAIL_SERVICE_WIDTH_M = 4;
+const TRACK_WIDTH_M = 4.5;
+
+/** Linear waterways, with default widths where none is tagged. */
+const WATERWAY_CLASSES: Record<string, number> = {
+  canal: 8, river: 16, stream: 3, ditch: 2, drain: 2,
+};
+const WATERWAY_FILTER = Object.keys(WATERWAY_CLASSES).join('|');
+
+/** Airport surfaces. Runways almost always carry a real `width`. */
+const AEROWAY_CLASSES: Record<string, number> = {
+  runway: 45, taxiway: 23, taxilane: 15,
+};
+const AEROWAY_FILTER = Object.keys(AEROWAY_CLASSES).join('|');
+
 /** Typical width of one traffic lane, for deriving width from a lane count. */
 const LANE_WIDTH_M = 3.2;
 
@@ -155,6 +185,10 @@ export class OverpassSource implements OsmSource {
         `way["landuse"="reservoir"](${bb});` +
         `way["waterway"="riverbank"](${bb});` +
         `way["highway"~"^(${ROAD_FILTER})$"](${bb});` +
+        `way["railway"~"^(${RAIL_FILTER})$"](${bb});` +
+        `way["waterway"~"^(${WATERWAY_FILTER})$"](${bb});` +
+        `way["aeroway"~"^(${AEROWAY_FILTER}|apron)$"](${bb});` +
+        `relation["aeroway"="apron"]["type"="multipolygon"](${bb});` +
       `);out tags geom;`;
 
     opts.onProgress?.(0, 1);
@@ -163,7 +197,16 @@ export class OverpassSource implements OsmSource {
 
     const buildings: BuildingFeature[] = [];
     const water: WaterFeature[] = [];
+    const waterways: LineFeature[] = [];
     const roads: RoadFeature[] = [];
+    const railways: LineFeature[] = [];
+    const aeroways: LineFeature[] = [];
+    const pavedAreas: WaterFeature[] = [];
+
+    const asArea = (el: OverpassElement, tags: Record<string, string>) => {
+      const f = el.type === 'way' ? fromWay(el) : fromRelation(el);
+      return f ? { ring: f.ring, holes: f.holes, kind: tags.aeroway ?? waterKind(tags), name: f.name } : null;
+    };
 
     for (const el of (json.elements ?? []) as OverpassElement[]) {
       const tags = el.tags ?? {};
@@ -171,16 +214,49 @@ export class OverpassSource implements OsmSource {
       if (tags.highway) {
         const road = toRoad(el, tags);
         if (road) roads.push(road);
+
+      } else if (tags.railway) {
+        const line = toLine(el, tags.railway, railWidth(tags));
+        if (line) railways.push(line);
+
+      } else if (tags.aeroway === 'apron') {
+        const area = asArea(el, tags);
+        if (area) pavedAreas.push(area);
+
+      } else if (tags.aeroway && AEROWAY_CLASSES[tags.aeroway] !== undefined) {
+        // Runways are usually centrelines but are sometimes drawn as areas.
+        if (isClosed(el)) {
+          const area = asArea(el, tags);
+          if (area) pavedAreas.push(area);
+        } else {
+          const line = toLine(el, tags.aeroway, widthFrom(tags, AEROWAY_CLASSES[tags.aeroway]));
+          if (line) aeroways.push(line);
+        }
+
       } else if (tags.building) {
         const b = el.type === 'way' ? fromWay(el) : fromRelation(el);
         if (b) buildings.push(b);
+
       } else if (isWater(tags)) {
         const w = el.type === 'way' ? fromWay(el) : fromRelation(el);
         if (w) water.push({ ring: w.ring, holes: w.holes, kind: waterKind(tags), name: w.name });
+
+      } else if (tags.waterway && WATERWAY_CLASSES[tags.waterway] !== undefined) {
+        // A closed waterway is the bank of a wide one, so treat it as an area.
+        if (isClosed(el)) {
+          const w = el.type === 'way' ? fromWay(el) : fromRelation(el);
+          if (w) water.push({ ring: w.ring, holes: w.holes, kind: tags.waterway, name: w.name });
+        } else {
+          const line = toLine(el, tags.waterway, widthFrom(tags, WATERWAY_CLASSES[tags.waterway]));
+          if (line) waterways.push(line);
+        }
       }
     }
 
-    return { buildings, water, roads, bbox, fetchedAt: Date.now() };
+    return {
+      buildings, water, waterways, roads, railways, aeroways, pavedAreas,
+      bbox, fetchedAt: Date.now(),
+    };
   }
 
   private async request(query: string, signal?: AbortSignal): Promise<{ elements?: unknown[]; remark?: string }> {
@@ -453,6 +529,54 @@ function parseNumber(raw: string | undefined): number | null {
 
 /** Guards against typos like `height=1000` on a corner shop. */
 const clampHeight = (m: number) => Math.max(1.5, Math.min(830, m));
+
+function isClosed(el: OverpassElement): boolean {
+  const g = el.geometry;
+  if (el.type !== 'way' || !g || g.length < 4) return el.type === 'relation';
+  return Math.abs(g[0].lat - g[g.length - 1].lat) < 1e-9
+    && Math.abs(g[0].lon - g[g.length - 1].lon) < 1e-9;
+}
+
+function toLine(el: OverpassElement, kind: string, width: {
+  widthM: number; widthSource: LineFeature['widthSource'];
+}): LineFeature | null {
+  if (el.type !== 'way' || !el.geometry || el.geometry.length < 2) return null;
+  return {
+    line: el.geometry.map((n) => [n.lon, n.lat]),
+    widthM: width.widthM,
+    widthSource: width.widthSource,
+    kind,
+    name: el.tags?.name,
+  };
+}
+
+function widthFrom(tags: Record<string, string>, fallbackM: number): {
+  widthM: number; widthSource: LineFeature['widthSource'];
+} {
+  const tagged = parseLength(tags.width);
+  if (tagged !== null && tagged > 0.3 && tagged < 200) {
+    return { widthM: tagged, widthSource: 'tag' };
+  }
+  return { widthM: fallbackM, widthSource: 'default' };
+}
+
+/** Rail corridors widen with track count, and narrow for sidings and yards. */
+function railWidth(tags: Record<string, string>): {
+  widthM: number; widthSource: LineFeature['widthSource'];
+} {
+  const tagged = parseLength(tags.width);
+  if (tagged !== null && tagged > 0.3 && tagged < 200) {
+    return { widthM: tagged, widthSource: 'tag' };
+  }
+
+  const tracks = parseNumber(tags.tracks);
+  if (tracks !== null && tracks >= 1 && tracks <= 40) {
+    return { widthM: Math.max(3, tracks * TRACK_WIDTH_M), widthSource: 'lanes' };
+  }
+
+  if (tags.service) return { widthM: RAIL_SERVICE_WIDTH_M, widthSource: 'default' };
+  return { widthM: RAIL_CLASSES[tags.railway] ?? 5, widthSource: 'default' };
+}
 
 function isWater(tags: Record<string, string>): boolean {
   return tags.natural === 'water'

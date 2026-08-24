@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_SPEC } from '@street-print/spec';
-import { applySurfaceLayers, LAND, WATER, ROAD, metresPerCell } from './surface.ts';
+import {
+  applySurfaceLayers, EMPTY_SURFACE_INPUT, LAND, WATER, ROAD, RAIL, metresPerCell,
+} from './surface.ts';
 import { buildTerrainSolid, type HeightGrid } from './terrain.ts';
 import { validateMesh, isPrintable } from './validate.ts';
 import { makeFrame } from './frame.ts';
@@ -26,8 +28,11 @@ const scaleOf = (g: HeightGrid) => {
 
 const settings = {
   seaLevelM: 0, waterDropMm: 1, waveAmplitudeMm: 0.2, waveSpacingMm: 3,
-  roadDepthMm: 0.5, minRoadWidthMm: 1,
+  roadDepthMm: 0.5, minRoadWidthMm: 1, railDepthMm: 0.7, pavedDepthMm: 0.25,
 };
+
+/** Convenience so each test only names the layers it cares about. */
+const layers = (over: Partial<typeof EMPTY_SURFACE_INPUT> = {}) => ({ ...EMPTY_SURFACE_INPUT, ...over });
 
 /** A lon/lat point at fractional grid position (u, v) across the bbox. */
 const at = (u: number, v: number): number[] => [
@@ -37,7 +42,7 @@ const at = (u: number, v: number): number[] => [
 
 test('sea is found from elevation and recessed below the shore', () => {
   const g = coastGrid();
-  const r = applySurfaceLayers(g, scaleOf(g), [], [], settings);
+  const r = applySurfaceLayers(g, scaleOf(g), layers(), settings);
 
   assert.ok(r.stats.seaLevelUsed);
   assert.ok(r.stats.waterCells > 0.3 * W * H, `expected ~a third water, got ${r.stats.waterCells}`);
@@ -54,7 +59,7 @@ test('sea is found from elevation and recessed below the shore', () => {
 test('ripples stay within their amplitude and never crest above the shoreline', () => {
   const g = coastGrid();
   const scale = scaleOf(g);
-  const r = applySurfaceLayers(g, scale, [], [], settings);
+  const r = applySurfaceLayers(g, scale, layers(), settings);
 
   const vertical = 1 / (scale.mmPerMeter * scale.zExaggeration);
   const surfaceLevel = 0;                    // sea level
@@ -77,7 +82,7 @@ test('ripples stay within their amplitude and never crest above the shoreline', 
 
 test('an amplitude larger than the drop is clamped rather than flooding the land', () => {
   const g = coastGrid();
-  const r = applySurfaceLayers(g, scaleOf(g), [], [],
+  const r = applySurfaceLayers(g, scaleOf(g), layers(),
     { ...settings, waterDropMm: 0.3, waveAmplitudeMm: 2 });
 
   for (let i = 0; i < r.classes.length; i++) {
@@ -95,7 +100,7 @@ test('an inland lake polygon flattens to its own level', () => {
     }),
   };
   const lake = { ring: [at(0.35, 0.35), at(0.65, 0.35), at(0.65, 0.65), at(0.35, 0.65)] };
-  const r = applySurfaceLayers(g, scaleOf(g), [lake], [],
+  const r = applySurfaceLayers(g, scaleOf(g), layers({ waterAreas: [lake] }),
     { ...settings, seaLevelM: null, waveAmplitudeMm: 0 });
 
   const levels: number[] = [];
@@ -109,7 +114,7 @@ test('roads carve grooves of the requested depth', () => {
   const g = coastGrid();
   const scale = scaleOf(g);
   const road = { line: [at(0.5, 0.05), at(0.5, 0.95)], widthM: 40 };
-  const r = applySurfaceLayers(g, scale, [], [road], { ...settings, seaLevelM: null });
+  const r = applySurfaceLayers(g, scale, layers({ roads: [road] }), { ...settings, seaLevelM: null });
 
   assert.ok(r.stats.roadCells > 0, 'road should mark some cells');
 
@@ -130,8 +135,8 @@ test('roads are not carved through water', () => {
   const g = coastGrid();
   // A road crossing the whole width, so it would cut the sea if unguarded.
   const road = { line: [at(0.02, 0.5), at(0.98, 0.5)], widthM: 40 };
-  const withRoad = applySurfaceLayers(g, scaleOf(g), [], [road], settings);
-  const noRoad = applySurfaceLayers(g, scaleOf(g), [], [], settings);
+  const withRoad = applySurfaceLayers(g, scaleOf(g), layers({ roads: [road] }), settings);
+  const noRoad = applySurfaceLayers(g, scaleOf(g), layers(), settings);
 
   const row = Math.floor(H / 2);
   for (let x = 0; x < W / 4; x++) {
@@ -145,7 +150,7 @@ test('a carved grid still builds a printable solid', () => {
   const g = coastGrid();
   const road = { line: [at(0.4, 0.05), at(0.6, 0.5), at(0.4, 0.95)], widthM: 30 };
   const lake = { ring: [at(0.7, 0.6), at(0.9, 0.6), at(0.9, 0.85), at(0.7, 0.85)] };
-  const r = applySurfaceLayers(g, scaleOf(g), [lake], [road], settings);
+  const r = applySurfaceLayers(g, scaleOf(g), layers({ waterAreas: [lake], roads: [road] }), settings);
 
   const { mesh, vertexClasses } = buildTerrainSolid(r.grid, print, r.classes);
   const report = validateMesh(mesh);
@@ -163,7 +168,7 @@ test('cell size matches the ground extent', () => {
 
 test('layers are inert when nothing is supplied', () => {
   const g = coastGrid();
-  const r = applySurfaceLayers(g, scaleOf(g), [], [], { ...settings, seaLevelM: null });
+  const r = applySurfaceLayers(g, scaleOf(g), layers(), { ...settings, seaLevelM: null });
   assert.equal(r.stats.waterCells, 0);
   assert.equal(r.stats.roadCells, 0);
   for (let i = 0; i < r.grid.data.length; i++) assert.equal(r.grid.data[i], g.data[i]);

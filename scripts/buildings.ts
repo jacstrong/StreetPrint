@@ -24,7 +24,10 @@ for (const place of PLACES) {
   const spec = makeSpec(place.bbox, {
     label: place.label,
     resolution: 512,
-    layers: { terrain: true, buildings: true, water: true, roads: true, label: false },
+    layers: {
+      terrain: true, buildings: true, water: true, roads: true,
+      railways: true, aeroways: true, label: false,
+    },
     print: { ...DEFAULT_SPEC.print, sizeMm: 180, zExaggeration: 2 },
     waterDepthM: 8,
   });

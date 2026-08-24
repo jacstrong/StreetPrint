@@ -5,7 +5,8 @@ import { CachedOsmSource, cacheKey, snapBBox, subsetFeatures, type FeatureStore 
 import type { OsmFeatures, OsmSource } from './types.ts';
 
 const empty = (bbox: BBox): OsmFeatures => ({
-  buildings: [], water: [], roads: [], bbox, fetchedAt: Date.now(),
+  buildings: [], water: [], waterways: [], roads: [], railways: [],
+  aeroways: [], pavedAreas: [], bbox, fetchedAt: Date.now(),
 });
 
 /** Upstream stub that counts calls and can be told to fail. */
@@ -163,10 +164,23 @@ test('a snapped superset is narrowed back to what was asked for', () => {
     ],
     water: [{ ring: [[0.5, 0.5], [1.5, 0.5], [1.5, 1.5]] }],
     roads: [{ line: [[7, 7], [9, 9]], widthM: 8, kind: 'residential', rank: 5, widthSource: 'default' }],
+    waterways: [{ line: [[0.2, 0.2], [2, 2]], widthM: 8, kind: 'canal', widthSource: 'default' }],
+    railways: [{ line: [[8, 1], [9, 2]], widthM: 6, kind: 'rail', widthSource: 'default' }],
+    aeroways: [], pavedAreas: [],
   };
 
   const near = subsetFeatures(wide, { west: 0, south: 0, east: 3, north: 3 });
   assert.equal(near.buildings.length, 1);
   assert.equal(near.water.length, 1);
+  assert.equal(near.waterways.length, 1, 'the canal crosses the window');
   assert.equal(near.roads.length, 0);
+  assert.equal(near.railways.length, 0, 'the railway is outside it');
+});
+
+
+test('a cache entry from an older feature shape is not served', () => {
+  // Adding a field to OsmFeatures must invalidate what is already stored, or
+  // warm caches quietly return data missing the new layers.
+  const key = cacheKey(snapBBox(around(7.65, 45.97, 0.02)));
+  assert.match(key, /^osm\/v\d+:/, 'the key must carry a schema version');
 });

@@ -71,11 +71,33 @@ export interface RoadFeature {
   widthSource: 'tag' | 'lanes' | 'default';
 }
 
+/**
+ * A linear feature with a real-world width: canal, railway, runway.
+ *
+ * Most of what a map shows is mapped as a centreline, not an area. Price's
+ * canals, streams and railway are all lines; so are runways and taxiways.
+ */
+export interface LineFeature {
+  line: number[][];
+  widthM: number;
+  kind: string;
+  name?: string;
+  widthSource: 'tag' | 'lanes' | 'default';
+}
+
 /** Everything one Overpass round trip returns. */
 export interface OsmFeatures {
   buildings: BuildingFeature[];
+  /** Closed water: lakes, reservoirs, wide rivers drawn as polygons. */
   water: WaterFeature[];
+  /** Water drawn as a centreline: canals, streams, ditches. */
+  waterways: LineFeature[];
   roads: RoadFeature[];
+  railways: LineFeature[];
+  /** Runways and taxiways, drawn as centrelines. */
+  aeroways: LineFeature[];
+  /** Aprons and other paved airport areas. */
+  pavedAreas: WaterFeature[];
   /** Bbox actually fetched, which is a superset of the one requested. */
   bbox: BBox;
   fetchedAt: number;

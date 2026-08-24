@@ -7,6 +7,8 @@ const CORE_NS = 'http://schemas.microsoft.com/3dmanufacturing/core/2015/02';
 export interface ThreeMfObject {
   name: string;
   mesh: TriMesh;
+  /** Display colour as #rrggbb. Slicers use it to tell the objects apart. */
+  colour?: string;
 }
 
 export interface ThreeMfMeta {
@@ -31,6 +33,20 @@ export function exportThreeMf(objects: ThreeMfObject[], meta: ThreeMfMeta = {}):
     minZ = Math.min(minZ, b.min[2]);
   }
 
+  // A base-materials group, so a slicer opens the file with the parts already
+  // distinguishable rather than as a stack of identical grey objects.
+  const coloured = objects.filter((o) => o.colour);
+  const materialsId = objects.length + 1;
+  const materialIndex = new Map<string, number>();
+  coloured.forEach((o, i) => materialIndex.set(o.name, i));
+
+  const materials = coloured.length > 0
+    ? `<basematerials id="${materialsId}">` +
+      coloured.map((o) =>
+        `<base name="${esc(o.name)}" displaycolor="${normaliseColour(o.colour!)}"/>`).join('') +
+      `</basematerials>`
+    : '';
+
   const parts: string[] = [];
   objects.forEach((obj, n) => {
     const id = n + 1;
@@ -43,8 +59,10 @@ export function exportThreeMf(objects: ThreeMfObject[], meta: ThreeMfMeta = {}):
     for (let i = 0; i < idx.length; i += 3) {
       tris.push(`<triangle v1="${idx[i]}" v2="${idx[i + 1]}" v3="${idx[i + 2]}"/>`);
     }
+    const slot = materialIndex.get(obj.name);
+    const material = slot === undefined ? '' : ` pid="${materialsId}" pindex="${slot}"`;
     parts.push(
-      `<object id="${id}" type="model" name="${esc(obj.name)}"><mesh>` +
+      `<object id="${id}" type="model" name="${esc(obj.name)}"${material}><mesh>` +
       `<vertices>${verts.join('')}</vertices>` +
       `<triangles>${tris.join('')}</triangles>` +
       `</mesh></object>`,
@@ -63,7 +81,7 @@ export function exportThreeMf(objects: ThreeMfObject[], meta: ThreeMfMeta = {}):
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<model unit="millimeter" xml:lang="en-US" xmlns="${CORE_NS}">` +
     metaXml +
-    `<resources>${parts.join('')}</resources>` +
+    `<resources>${materials}${parts.join('')}</resources>` +
     `<build>${items}</build>` +
     `</model>`;
 
@@ -86,6 +104,12 @@ export function exportThreeMf(objects: ThreeMfObject[], meta: ThreeMfMeta = {}):
     '_rels/.rels': strToU8(rels),
     '3D/3dmodel.model': strToU8(model),
   }, { level: 6 });
+}
+
+/** 3MF wants #RRGGBBAA. */
+function normaliseColour(hex: string): string {
+  const h = hex.replace('#', '');
+  return `#${(h.length === 6 ? `${h}FF` : h).toUpperCase()}`;
 }
 
 const f = (n: number) => (Math.round(n * 1000) / 1000).toString();

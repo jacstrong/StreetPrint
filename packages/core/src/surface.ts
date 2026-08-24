@@ -16,6 +16,17 @@ export const LAND = 0;
 export const WATER = 1;
 export const ROAD = 2;
 export const SIDE = 3;
+export const RAIL = 4;
+export const PAVED = 5;
+
+/** Classes that get their own colour and their own inlay solid. */
+export const SURFACE_CLASSES = [WATER, ROAD, RAIL, PAVED] as const;
+export type SurfaceClass = typeof SURFACE_CLASSES[number];
+
+export const CLASS_NAMES: Record<number, string> = {
+  [LAND]: 'land', [WATER]: 'water', [ROAD]: 'roads',
+  [SIDE]: 'side', [RAIL]: 'rail', [PAVED]: 'paved',
+};
 
 export interface WaterInput {
   ring: number[][];
@@ -26,6 +37,25 @@ export interface RoadInput {
   line: number[][];
   widthM: number;
 }
+
+/** Everything the surface stage draws, grouped by how it should be treated. */
+export interface SurfaceInput {
+  /** Closed water, flattened to a level: lakes, reservoirs, wide rivers. */
+  waterAreas: WaterInput[];
+  /** Water drawn as a centreline. Follows the ground rather than flattening. */
+  waterLines: RoadInput[];
+  roads: RoadInput[];
+  railways: RoadInput[];
+  /** Runways and taxiways. */
+  pavedLines: RoadInput[];
+  /** Aprons and other paved airport areas. */
+  pavedAreas: WaterInput[];
+}
+
+export const EMPTY_SURFACE_INPUT: SurfaceInput = {
+  waterAreas: [], waterLines: [], roads: [], railways: [],
+  pavedLines: [], pavedAreas: [],
+};
 
 export interface SurfaceSettings {
   /** Elevation at or below which the raster counts as sea. null disables it. */
@@ -40,14 +70,21 @@ export interface SurfaceSettings {
   roadDepthMm: number;
   /** Narrow roads are widened to this so the groove survives the nozzle. */
   minRoadWidthMm: number;
+  /** Depth of a railway groove. Cut deeper than roads so the two read apart. */
+  railDepthMm: number;
+  /** Depth of paved airport surfaces. Shallow: they are areas, not channels. */
+  pavedDepthMm: number;
 }
 
 export interface SurfaceStats {
   waterCells: number;
   roadCells: number;
+  railCells: number;
+  pavedCells: number;
   totalCells: number;
   waterPolygons: number;
   roadSegments: number;
+  railSegments: number;
   seaLevelUsed: boolean;
   /** Cell spacing in printed mm -- roads narrower than ~2x this look ragged. */
   cellMm: number;
@@ -57,8 +94,16 @@ export interface SurfaceStats {
 
 export interface SurfaceResult {
   grid: HeightGrid;
-  /** One entry per grid cell: LAND, WATER or ROAD. */
+  /** One entry per grid cell: LAND, WATER, ROAD, RAIL or PAVED. */
   classes: Uint8Array;
+  /**
+   * What each cell's surface would be without its recess: the water level for
+   * water, the pre-groove ground for everything else.
+   *
+   * This is what a coloured inlay fills up to, so its top sits flush with the
+   * surrounding land instead of at the bottom of the channel.
+   */
+  reference: Float32Array;
   stats: SurfaceStats;
 }
 
@@ -72,13 +117,13 @@ export interface SurfaceScale {
 export function applySurfaceLayers(
   grid: HeightGrid,
   scale: SurfaceScale,
-  water: WaterInput[],
-  roads: RoadInput[],
+  input: SurfaceInput,
   settings: SurfaceSettings,
 ): SurfaceResult {
   const { width: W, height: H } = grid;
   const cells = W * H;
   const data = Float32Array.from(grid.data);
+  const reference = Float32Array.from(grid.data);
   const classes = new Uint8Array(cells);
 
   // Printed millimetres to real metres, for each axis.
@@ -86,10 +131,11 @@ export function applySurfaceLayers(
   const cellMm = scale.widthMm / (W - 1);
 
   const stats: SurfaceStats = {
-    waterCells: 0, roadCells: 0, totalCells: cells,
-    waterPolygons: water.length, roadSegments: 0,
+    waterCells: 0, roadCells: 0, railCells: 0, pavedCells: 0, totalCells: cells,
+    waterPolygons: input.waterAreas.length, roadSegments: 0, railSegments: 0,
     seaLevelUsed: false, cellMm, effectiveMinRoadMm: settings.minRoadWidthMm,
   };
+  const cellMetres = metresPerCell(grid);
 
   // --- Water mask. Sea comes from the elevation itself; lakes and rivers come
   //     from OSM polygons, each flattened to its own level.
@@ -107,7 +153,21 @@ export function applySurfaceLayers(
     }
   }
 
-  for (const body of water) {
+  // Linear water -- canals, streams, ditches -- is a channel cut into the
+  // ground, not a body with a level. Price's canals are all centrelines, and
+  // flattening a stream that runs down a valley would be plainly wrong, so
+  // these follow the terrain and are simply recessed into it.
+  if (input.waterLines.length > 0) {
+    const stroke = strokeCoverage(grid, input.waterLines, settings.minRoadWidthMm, scale, cellMetres);
+    for (let i = 0; i < cells; i++) {
+      if (stroke[i] > 0.5) {
+        waterMask[i] = 1;
+        waterLevel[i] = grid.data[i];
+      }
+    }
+  }
+
+  for (const body of input.waterAreas) {
     const inside = rasterisePolygon(grid, body);
     if (inside.length === 0) continue;
     // A low percentile rather than the mean: the surface should sit at the
@@ -140,39 +200,45 @@ export function applySurfaceLayers(
       z += waveM * fade * Math.sin((2 * Math.PI * mm) / settings.waveSpacingMm);
     }
     data[i] = z;
+    reference[i] = waterLevel[i];
     classes[i] = WATER;
     stats.waterCells++;
   }
 
-  // --- Roads, as grooves. Coverage is a distance field so the groove walls
-  //     taper instead of stair-stepping across the raster.
-  if (roads.length > 0 && settings.roadDepthMm > 0) {
-    const coverage = new Float32Array(cells);
-    const cellMetres = metresPerCell(grid);
-    /**
-     * A groove narrower than one raster cell cannot reach full depth: no cell
-     * centre ever falls close enough to the centreline, so the road comes out
-     * as a shallow smudge that will not survive the nozzle. Floor the radius at
-     * one cell so every road has a properly cut core, whatever the resolution.
-     */
-    const minHalfWidthM = Math.max((settings.minRoadWidthMm / 2) / scale.mmPerMeter, cellMetres);
+  stats.effectiveMinRoadMm = Math.max(settings.minRoadWidthMm, 2 * cellMetres * scale.mmPerMeter);
 
-    for (const road of roads) {
-      const halfWidthM = Math.max(road.widthM / 2, minHalfWidthM);
-      stats.roadSegments += Math.max(0, road.line.length - 1);
-      strokePolyline(grid, road.line, halfWidthM, cellMetres, coverage);
-    }
+  // --- Paved areas first, then rail, then roads. Later layers win where they
+  //     overlap, which puts a level crossing on the road rather than the track
+  //     and keeps a taxiway from cutting through the apron it sits on.
+  carve(input.pavedAreas.length > 0 ? areaCoverage(grid, input.pavedAreas) : null,
+    PAVED, settings.pavedDepthMm);
+  carve(strokeOrNull(input.pavedLines), PAVED, settings.pavedDepthMm);
+  carve(strokeOrNull(input.railways, (n) => { stats.railSegments += n; }), RAIL, settings.railDepthMm);
+  carve(strokeOrNull(input.roads, (n) => { stats.roadSegments += n; }), ROAD, settings.roadDepthMm);
 
-    stats.effectiveMinRoadMm = Math.max(settings.minRoadWidthMm, 2 * cellMetres * scale.mmPerMeter);
+  function strokeOrNull(lines: RoadInput[], count?: (n: number) => void): Float32Array | null {
+    if (lines.length === 0) return null;
+    for (const l of lines) count?.(Math.max(0, l.line.length - 1));
+    return strokeCoverage(grid, lines, settings.minRoadWidthMm, scale, cellMetres);
+  }
 
-    const depthM = settings.roadDepthMm * vertical;
+  function carve(coverage: Float32Array | null, cls: number, depthMm: number): void {
+    if (!coverage || depthMm <= 0) return;
+    const depthM = depthMm * vertical;
     for (let i = 0; i < cells; i++) {
       if (coverage[i] <= 0) continue;
       if (waterMask[i]) continue;              // bridges are not worth the complexity
-      data[i] -= depthM * coverage[i];
+      // Successive layers cut from the same reference, so a road crossing a
+      // taxiway does not end up twice as deep as either.
+      data[i] = reference[i] - depthM * coverage[i];
       if (coverage[i] > 0.5) {
-        classes[i] = ROAD;
-        stats.roadCells++;
+        if (classes[i] === ROAD) stats.roadCells--;
+        else if (classes[i] === RAIL) stats.railCells--;
+        else if (classes[i] === PAVED) stats.pavedCells--;
+        classes[i] = cls;
+        if (cls === ROAD) stats.roadCells++;
+        else if (cls === RAIL) stats.railCells++;
+        else stats.pavedCells++;
       }
     }
   }
@@ -183,7 +249,36 @@ export function applySurfaceLayers(
     if (data[i] > maxM) maxM = data[i];
   }
 
-  return { grid: { ...grid, data, minM, maxM }, classes, stats };
+  return { grid: { ...grid, data, minM, maxM }, classes, reference, stats };
+}
+
+/**
+ * Rasterises a set of centrelines into a coverage field.
+ *
+ * A groove narrower than one raster cell cannot reach full depth: no cell centre
+ * ever falls close enough to the line, so it comes out as a shallow smudge that
+ * will not survive the nozzle. Flooring the radius at one cell gives every
+ * feature a properly cut core, whatever the resolution.
+ */
+function strokeCoverage(
+  grid: HeightGrid, lines: RoadInput[], minWidthMm: number,
+  scale: SurfaceScale, cellMetres: number,
+): Float32Array {
+  const coverage = new Float32Array(grid.width * grid.height);
+  const minHalfWidthM = Math.max((minWidthMm / 2) / scale.mmPerMeter, cellMetres);
+  for (const item of lines) {
+    strokePolyline(grid, item.line, Math.max(item.widthM / 2, minHalfWidthM), cellMetres, coverage);
+  }
+  return coverage;
+}
+
+/** Rasterises closed areas into a coverage field, filled solid. */
+function areaCoverage(grid: HeightGrid, areas: WaterInput[]): Float32Array {
+  const coverage = new Float32Array(grid.width * grid.height);
+  for (const area of areas) {
+    for (const i of rasterisePolygon(grid, area)) coverage[i] = 1;
+  }
+  return coverage;
 }
 
 /* ---- Raster helpers ---- */

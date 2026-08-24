@@ -1,10 +1,10 @@
 import type { ModelSpec, PrintSettings } from '@street-print/spec';
 import { isValidBBox } from '@street-print/spec';
 import {
-  analysePrint, applySurfaceLayers, buildBuildingSolids, buildTerrainSolid,
-  exportStl, exportThreeMf, makeFrame, validateMesh,
+  analysePrint, applySurfaceLayers, buildBuildingSolids, buildInlaySolids,
+  buildTerrainSolid, exportStl, exportThreeMf, makeFrame, validateMesh,
   type BuildingStats, type ModelFrame, type MeshReport, type PrintAnalysis,
-  type SurfaceStats, type TriMesh,
+  type SurfaceInput, type SurfaceStats, type TriMesh,
 } from '@street-print/core';
 import {
   getElevationSource, getOsmSource, OvertureHttpSource, OvertureUnavailable,
@@ -155,12 +155,23 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
   // size, never on elevation, so a provisional frame is exact for this purpose.
   const provisional = makeFrame(clamped.bbox, clamped.minM, clamped.maxM, spec.print);
 
-  const waterInput = spec.layers.water ? (features?.water ?? []) : [];
   const roadInput = spec.layers.roads
     ? (features?.roads ?? []).filter((r) => r.rank <= spec.surface.maxRoadRank)
     : [];
 
-  const carved = (spec.layers.water || spec.layers.roads)
+  const surfaceInput: SurfaceInput = {
+    waterAreas: spec.layers.water ? (features?.water ?? []) : [],
+    waterLines: spec.layers.water ? (features?.waterways ?? []) : [],
+    roads: roadInput,
+    railways: spec.layers.railways ? (features?.railways ?? []) : [],
+    pavedLines: spec.layers.aeroways ? (features?.aeroways ?? []) : [],
+    pavedAreas: spec.layers.aeroways ? (features?.pavedAreas ?? []) : [],
+  };
+
+  const wantsSurface = spec.layers.water || spec.layers.roads
+    || spec.layers.railways || spec.layers.aeroways;
+
+  const carved = wantsSurface
     ? applySurfaceLayers(
         clamped,
         {
@@ -168,8 +179,7 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
           zExaggeration: provisional.zExaggeration,
           widthMm: provisional.widthMm,
         },
-        waterInput,
-        roadInput,
+        surfaceInput,
         {
           seaLevelM: spec.layers.water && spec.surface.seaFromElevation ? 0 : null,
           waterDropMm: spec.surface.waterDropMm,
@@ -177,6 +187,8 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
           waveSpacingMm: spec.surface.waveSpacingMm,
           roadDepthMm: spec.layers.roads ? spec.surface.roadDepthMm : 0,
           minRoadWidthMm: spec.surface.minRoadWidthMm,
+          railDepthMm: spec.layers.railways ? spec.surface.railDepthMm : 0,
+          pavedDepthMm: spec.layers.aeroways ? spec.surface.pavedDepthMm : 0,
         },
       )
     : null;
@@ -189,6 +201,14 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
   report('validating', -1, 'Checking mesh for printability');
   const meshReport = validateMesh(mesh);
   const parts: ModelPart[] = [{ name: 'terrain', mesh, report: meshReport, vertexClasses }];
+
+  // Coloured inlays fill the recesses just cut, so the same carve serves both a
+  // single-material impression and a multi-material print.
+  if (spec.print.multiMaterial && carved) {
+    for (const inlay of buildInlaySolids(working, carved.reference, carved.classes, frame)) {
+      parts.push({ name: inlay.name, mesh: inlay.mesh, report: validateMesh(inlay.mesh) });
+    }
+  }
 
   const analysis = analysePrint(frame, meshReport, spec.print);
   const attribution = [grid.attribution];
@@ -405,6 +425,19 @@ function describeBuildings(
   }
 }
 
+/**
+ * Display colours written into the 3MF, so a slicer opens the file with the
+ * parts already distinguishable instead of as a stack of identical grey objects.
+ */
+const PART_COLOURS: Record<string, string> = {
+  terrain: '#6f8f5a',
+  buildings: '#d8d3c8',
+  water: '#2f6f9f',
+  roads: '#4a4a4f',
+  rail: '#8a5a3c',
+  paved: '#9a9a94',
+};
+
 export type ExportFormat = 'stl' | '3mf';
 
 export interface ExportedFile {
@@ -431,7 +464,7 @@ export function exportModel(result: BuildResult, format: ExportFormat): Exported
     filename: `${base}.3mf`,
     mime: 'model/3mf',
     bytes: exportThreeMf(
-      result.parts.map((p) => ({ name: p.name, mesh: p.mesh })),
+      result.parts.map((p) => ({ name: p.name, mesh: p.mesh, colour: PART_COLOURS[p.name] })),
       {
         title: result.spec.label ?? base,
         designer: 'street-print',

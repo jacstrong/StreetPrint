@@ -22,6 +22,16 @@ import type { FetchOptions, OsmFeatures, OsmSource } from './types.ts';
  * your own Overpass, or preprocess Overture into your own tiles.
  */
 
+/**
+ * Bumped whenever the shape of OsmFeatures changes.
+ *
+ * Without it, adding a field means every cached entry silently serves data
+ * missing that field -- railways and canals came back empty for anyone with a
+ * warm cache, with nothing in the UI to suggest why. A stale schema has to look
+ * like a miss, not like an empty result.
+ */
+const SCHEMA = 2;
+
 /** Cache entries older than this are refetched. OSM moves slowly. */
 const TTL_MS = 14 * 24 * 60 * 60 * 1000;
 /** Hard floor on the interval between outbound requests. */
@@ -174,7 +184,7 @@ export function snapBBox(bbox: BBox): BBox {
 
 export function cacheKey(bbox: BBox): string {
   const r = (n: number) => n.toFixed(6);
-  return `osm:${r(bbox.west)},${r(bbox.south)},${r(bbox.east)},${r(bbox.north)}`;
+  return `osm/v${SCHEMA}:${r(bbox.west)},${r(bbox.south)},${r(bbox.east)},${r(bbox.north)}`;
 }
 
 /**
@@ -199,7 +209,11 @@ export function subsetFeatures(features: OsmFeatures, bbox: BBox): OsmFeatures {
     ...features,
     buildings: features.buildings.filter((b) => overlaps(b.ring)),
     water: features.water.filter((w) => overlaps(w.ring)),
+    pavedAreas: features.pavedAreas.filter((a) => overlaps(a.ring)),
+    waterways: features.waterways.filter((w) => overlaps(w.line)),
     roads: features.roads.filter((r) => overlaps(r.line)),
+    railways: features.railways.filter((r) => overlaps(r.line)),
+    aeroways: features.aeroways.filter((a) => overlaps(a.line)),
   };
 }
 

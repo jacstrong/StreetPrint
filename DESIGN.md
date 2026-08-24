@@ -284,6 +284,63 @@ most of the signal -- small means house means pitched, large means flat.
 
 ---
 
+## 6b. Railways, canals and airports
+
+Most of what a map shows is mapped as a **centreline, not an area**. Over Price
+that is 13 `railway=rail` ways, 24 `waterway=canal` lines and 15 streams -- every
+one of them invisible until the pipeline learned to buffer lines into widths.
+The railway corridor showing up as a blank strip that the roads avoided was the
+symptom of exactly that.
+
+| Feature | Source | Treatment |
+|---|---|---|
+| Railways | `railway=rail` and friends | Groove, cut deeper than roads so the two read apart |
+| Canals, streams, ditches | `waterway=*` centrelines | Recessed channel classed as water |
+| Runways, taxiways | `aeroway=*` centrelines | Shallow paved recess |
+| Aprons | `aeroway=apron` polygons | Shallow paved recess |
+
+Two distinctions matter:
+
+**A closed way is an area, an open one is a line.** A wide river drawn as a bank
+polygon and a canal drawn as a centreline both carry `waterway` tags; only the
+geometry tells them apart.
+
+**Linear water follows the ground; area water flattens.** A lake has a level. A
+canal running down a valley does not, and flattening one would be plainly wrong,
+so centreline water is recessed relative to the local terrain rather than
+levelled.
+
+Widths come from `width` where tagged, then from a count (`lanes` for roads,
+`tracks` for railways), then from a per-class default. A rail corridor default is
+6 m rather than the 1.435 m gauge, because what shows at print scale is ballast
+and clearance, not the rails.
+
+Layers are carved in order -- paved, then rail, then roads -- so a level crossing
+lands on the road rather than the track, and each cuts from the same reference
+surface so a crossing is not twice as deep as either feature.
+
+---
+
+## 6c. Multi-material output
+
+Turning on `print.multiMaterial` adds a solid filling each recess, so terrain,
+water, roads and rail can each take their own filament. **The impressions stay
+either way**: it adds parts, it does not change the single-material geometry. One
+carve serves both.
+
+Each inlay is a heightfield patch over the cells of one class -- top at the
+reference surface (the water level, or the pre-groove ground), bottom at the
+carved one, walls around the region boundary. Because the top sits at the
+pre-recess surface, the inlay finishes flush with the surrounding land rather
+than proud or sunken, with no seam to tune.
+
+A box per cell would be far simpler and would duplicate an internal face on every
+shared wall. The 3MF also carries a `basematerials` group with a display colour
+per part, so a slicer opens the file with the objects already distinguishable
+rather than as a stack of identical grey solids.
+
+---
+
 ## 7. Things that cost real time
 
 Each of these is a trap that looks like it works until it doesn't.
@@ -389,6 +446,21 @@ Cache bookkeeping was attached with `pending.finally(() => map.delete(key))`.
 became an unhandled rejection on *every failed fetch* -- console noise in the
 browser and a hard crash in Node, entirely separate from the caller's own error
 handling. The tests caught it; nothing else would have.
+
+### Region solids pinch at diagonal corners
+Where two patches of one class touch at only a corner, the quads around that
+node form a checkerboard. Sharing a single vertex there puts **four** wall
+triangles on one vertical edge: watertight, but non-manifold, and the sort of
+thing that leaves a slicer guessing. The node has to be split into one vertex per
+diagonal branch. Real data is full of these -- 272 along Price's railway alone --
+and none of the hand-built test cases produced one, so it only showed up when the
+validator ran against a real town.
+
+### A cache with no schema version silently serves stale shapes
+Adding `railways` and `waterways` to `OsmFeatures` meant every warm cache
+returned entries missing those fields, so the new layers came back empty with
+nothing in the UI to explain why. The cache key now carries a schema number: a
+changed shape has to look like a miss, not like an empty result.
 
 ### A skillion roof is a prism, not a box with a tilted lid
 Building it as a box and lifting two of the top corners leaves the low edge with

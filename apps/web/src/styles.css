@@ -131,6 +131,11 @@ body {
 }
 .check.strong { color: var(--text); font-weight: 600; font-size: 13px; margin-top: 12px; }
 
+.hint {
+  font-size: 11px; color: var(--muted); line-height: 1.45;
+  margin: -4px 0 10px; padding-left: 21px;
+}
+
 .section {
   font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
   color: var(--muted); margin: 0 0 4px; font-weight: 600;

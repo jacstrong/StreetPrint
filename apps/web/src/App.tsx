@@ -71,7 +71,10 @@ export function App() {
     setWidthKm(p.km);
     setHeightKm(p.km);
     setLabel(p.name);
-    setLayers((l) => ({ ...l, buildings: p.city, roads: p.city, water: true }));
+    setLayers((l) => ({
+      ...l, buildings: p.city, roads: p.city, water: true,
+      railways: p.city, aeroways: p.city,
+    }));
     setResolution(p.city ? 384 : 256);
     setPrint((s) => ({ ...s, zExaggeration: p.zExaggeration }));
   };
@@ -195,6 +198,30 @@ export function App() {
           )}
 
           <label className="check strong">
+            <input type="checkbox" checked={layers.railways}
+              onChange={(e) => setLayers({ ...layers, railways: e.target.checked })} />
+            Railways
+          </label>
+          {layers.railways && (
+            <Field label="Rail groove depth" value={`${surface.railDepthMm.toFixed(2)} mm`}>
+              <input type="range" min={0.1} max={2} step={0.05} value={surface.railDepthMm}
+                onChange={(e) => setSurface({ ...surface, railDepthMm: +e.target.value })} />
+            </Field>
+          )}
+
+          <label className="check strong">
+            <input type="checkbox" checked={layers.aeroways}
+              onChange={(e) => setLayers({ ...layers, aeroways: e.target.checked })} />
+            Airports
+          </label>
+          {layers.aeroways && (
+            <Field label="Paved depth" value={`${surface.pavedDepthMm.toFixed(2)} mm`}>
+              <input type="range" min={0.05} max={1.5} step={0.05} value={surface.pavedDepthMm}
+                onChange={(e) => setSurface({ ...surface, pavedDepthMm: +e.target.value })} />
+            </Field>
+          )}
+
+          <label className="check strong">
             <input type="checkbox" checked={layers.buildings}
               onChange={(e) => setLayers({ ...layers, buildings: e.target.checked })} />
             Buildings
@@ -248,6 +275,19 @@ export function App() {
 
           <hr />
 
+          <hr />
+          <h2 className="section">Output</h2>
+
+          <label className="check strong">
+            <input type="checkbox" checked={print.multiMaterial}
+              onChange={(e) => setPrint({ ...print, multiMaterial: e.target.checked })} />
+            Multi-material parts
+          </label>
+          <p className="hint">
+            Adds a separate coloured solid filling each recess, so water, roads and rail
+            can take their own filament. The impressions stay either way.
+          </p>
+
           <label className="check">
             <input type="checkbox" checked={wireframe} onChange={(e) => setWireframe(e.target.checked)} />
             Show wireframe
@@ -268,6 +308,14 @@ export function App() {
                 <Stat k="Build time" v={`${summary.elapsedMs} ms${summary.cached ? ' (cached)' : ''}`} />
               </dl>
 
+              {summary.reports.length > 1 && (
+                <dl className="stats">
+                  {summary.reports.map((r) => (
+                    <Stat key={r.name} k={r.name} v={`${r.report.triangles.toLocaleString()} tris`} />
+                  ))}
+                </dl>
+              )}
+
               <div className={`verdict ${printable ? 'ok' : 'bad'}`}>
                 {printable
                   ? `${summary.reports.length === 1 ? 'Mesh is' : 'All parts are'} watertight, manifold and correctly oriented`
@@ -284,6 +332,12 @@ export function App() {
                   )}
                   {layers.roads && (
                     <Stat k="Roads" v={`${summary.surface.roadSegments.toLocaleString()} segments`} />
+                  )}
+                  {layers.railways && (
+                    <Stat k="Rail" v={`${summary.surface.railSegments.toLocaleString()} segments`} />
+                  )}
+                  {layers.aeroways && summary.surface.pavedCells > 0 && (
+                    <Stat k="Paved" v={`${((summary.surface.pavedCells / summary.surface.totalCells) * 100).toFixed(1)}%`} />
                   )}
                 </dl>
               )}

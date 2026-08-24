@@ -19,8 +19,12 @@ export interface BBox {
 export interface LayerFlags {
   terrain: boolean;
   buildings: boolean;
+  /** Lakes and sea, plus canals, streams and ditches drawn as centrelines. */
   water: boolean;
   roads: boolean;
+  railways: boolean;
+  /** Runways, taxiways and aprons. */
+  aeroways: boolean;
   label: boolean;
 }
 
@@ -43,6 +47,13 @@ export interface PrintSettings {
   buildingHeightScale: number;
   /** What to do with footprints too narrow to print at the chosen scale. */
   thinBuildings: 'widen' | 'drop' | 'keep';
+  /**
+   * Emit water, roads, rail and paved areas as separate solids filling their own
+   * recesses, so a multi-material printer can give each its own filament. The
+   * single-material geometry is unchanged either way -- this adds parts, it does
+   * not remove the impressions.
+   */
+  multiMaterial: boolean;
   /**
    * Roof handling. 'auto' infers a shape from size and type where none is
    * mapped, which is nearly everywhere; 'tagged' uses only what the data says;
@@ -71,6 +82,10 @@ export interface SurfaceSettings {
   minRoadWidthMm: number;
   /** Highest road rank to include: 0 motorway only, 6 every mapped street. */
   maxRoadRank: number;
+  /** Depth of a railway groove. Deeper than roads so the two read apart. */
+  railDepthMm: number;
+  /** Depth of paved airport surfaces, which are areas rather than channels. */
+  pavedDepthMm: number;
 }
 
 export interface SourceSettings {
@@ -112,7 +127,10 @@ export interface ModelSpec {
 export const DEFAULT_SPEC: Omit<ModelSpec, 'bbox'> = {
   version: SPEC_VERSION,
   resolution: 192,
-  layers: { terrain: true, buildings: false, water: false, roads: false, label: false },
+  layers: {
+    terrain: true, buildings: false, water: false, roads: false,
+    railways: false, aeroways: false, label: false,
+  },
   print: {
     sizeMm: 150,
     baseThicknessMm: 3,
@@ -121,6 +139,7 @@ export const DEFAULT_SPEC: Omit<ModelSpec, 'bbox'> = {
     minPerimeters: 2,
     buildingHeightScale: 1,
     thinBuildings: 'widen',
+    multiMaterial: false,
     roofs: 'auto',
     roofPitchRad: (30 * Math.PI) / 180,
   },
@@ -133,6 +152,8 @@ export const DEFAULT_SPEC: Omit<ModelSpec, 'bbox'> = {
     roadDepthMm: 0.5,
     minRoadWidthMm: 1,
     maxRoadRank: 5,
+    railDepthMm: 0.7,
+    pavedDepthMm: 0.25,
   },
   waterDepthM: null,
 };
