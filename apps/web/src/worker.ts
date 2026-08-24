@@ -1,14 +1,15 @@
 /// <reference lib="webworker" />
 import type { ModelSpec } from '@street-print/spec';
 import {
-  buildModel, createElevationCache, exportModel,
+  buildModel, buildTiles, createElevationCache, exportModel, exportTileBundle,
   type ExportFormat, type Progress,
 } from '@street-print/pipeline';
 import type { BuildResult } from '@street-print/pipeline';
 
 export interface BuildRequest { type: 'build'; id: number; spec: ModelSpec }
 export interface ExportRequest { type: 'export'; id: number; format: ExportFormat }
-export type WorkerRequest = BuildRequest | ExportRequest;
+export interface TilesRequest { type: 'tiles'; id: number; bedMm: number }
+export type WorkerRequest = BuildRequest | ExportRequest | TilesRequest;
 
 export interface ProgressMessage { type: 'progress'; id: number; progress: Progress }
 export interface PartGeometry {
@@ -53,6 +54,24 @@ const elevationCache = createElevationCache(8);
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
+
+  if (msg.type === 'tiles') {
+    if (!current) return post({ type: 'error', id: msg.id, message: 'nothing built yet' });
+    try {
+      const { results } = await buildTiles(current.spec, msg.bedMm, {
+        cache: elevationCache,
+        onProgress: (progress) => post({ type: 'progress', id: msg.id, progress }),
+      });
+      const base = (current.spec.label ?? 'model').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+      const file = exportTileBundle(results, base || 'model');
+      return post(
+        { type: 'exported', id: msg.id, filename: file.filename, mime: file.mime, bytes: file.bytes },
+        [file.bytes.buffer],
+      );
+    } catch (err) {
+      return post({ type: 'error', id: msg.id, message: (err as Error).message });
+    }
+  }
 
   if (msg.type === 'export') {
     if (!current) return post({ type: 'error', id: msg.id, message: 'nothing built yet' });

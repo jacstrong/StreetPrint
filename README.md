@@ -20,6 +20,7 @@ pnpm demo       # terrain end-to-end against live data, writes to out/
 pnpm buildings  # city models end-to-end, writes to out/
 pnpm price      # OSM vs Overture coverage, side by side
 pnpm multicolor # single vs multi-material output, side by side
+pnpm tiles      # split an oversized model into interlocking pieces
 ```
 
 ## How it is put together
@@ -79,6 +80,8 @@ Short version — the long version, with the reasoning, is in [DESIGN.md](DESIGN
   recess also gets a matching coloured solid to fill it.
 - **Most map features are centrelines, not areas.** Price's railway, canals and
   streams are all lines, so they are buffered to a width before rasterising.
+- **Tiles share one scale and one elevation datum.** Split the geography, not a
+  finished mesh, or the pieces will not meet at the seams.
 - **Overpass is free infrastructure.** One combined request per rebuild, snapped
   to a grid, cached persistently, throttled, and cut off by a breaker after
   repeated failures. See [DESIGN.md](DESIGN.md#5-staying-welcome-on-overpass).

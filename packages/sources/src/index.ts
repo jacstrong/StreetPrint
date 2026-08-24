@@ -5,6 +5,7 @@ export * from './terrarium.ts';
 export * from './overpass.ts';
 export * from './osm-cache.ts';
 export * from './overture-http.ts';
+export * from './geocode.ts';
 
 import { TerrariumSource } from './terrarium.ts';
 import { OverpassSource } from './overpass.ts';

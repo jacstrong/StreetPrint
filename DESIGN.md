@@ -341,6 +341,57 @@ rather than as a stack of identical grey solids.
 
 ---
 
+## 6d. Splitting a model across beds
+
+`planTiles` divides the geography, not a finished mesh. Each tile is a full
+pipeline run over its own slice, which keeps the seams exact -- a shared edge is
+the same line of longitude for both neighbours, to the last bit.
+
+Two things must be shared or the pieces will not assemble:
+
+- **Scale.** Left alone each tile would scale to its own longest side, so a
+  narrow edge tile would come out larger than a square middle one.
+- **Elevation datum.** Each tile would otherwise zero its own lowest point, and
+  neighbouring surfaces would sit at different heights.
+
+Both are forced through `FrameDatum`, taken from one coarse pass over the whole
+area before any tile is built. That pass is nearly free because it warms the same
+caches the tiles then hit -- six Rainier tiles take about six seconds in total.
+
+Registration is a slab underneath each tile: an extruded polygon from
+`-thickness` to 0, with tabs along the edges facing a neighbour and matching
+notches opposite. Tabs go east and south, notches west and north, so any two
+neighbours present a tab to a notch and the pieces only fit one way. Because the
+slab sits below the model and overlaps it in plan, it merges into the same
+printed object with no boolean work -- the same trick roofs use.
+
+Notches are cut wider and deeper than the tabs by a clearance, or a tab is
+exactly the size of its hole and will not go in.
+
+Output is one zip of per-tile 3MFs plus a README with the grid layout, since a
+pile of identical-looking pieces is useless without knowing which is which.
+
+---
+
+## 6e. When a build happens
+
+Panning used to start a build the moment the map settled, which is wrong
+whenever the settling was a pause for thought rather than an arrival. Framing is
+now committed explicitly with a Render button; everything else still applies
+live, because those rebuilds come off the cache and cost almost nothing.
+
+"Changed" is measured against the area's own size, not exactly. MapLibre round
+trips its centre through Mercator and hands back a value drifting by a fraction
+of a metre, which would light the button up every time anything moved the map.
+The threshold is a fifth of a percent of the area -- about 10 m across a 5 km
+model, well under one printed millimetre.
+
+Progress is weighted across stages rather than reported per stage, so the bar
+moves steadily instead of jumping. Stages that will not run are dropped from the
+weighting: on a warm cache the bar does not sit at 30% before it starts.
+
+---
+
 ## 7. Things that cost real time
 
 Each of these is a trap that looks like it works until it doesn't.
@@ -446,6 +497,13 @@ Cache bookkeeping was attached with `pending.finally(() => map.delete(key))`.
 became an unhandled rejection on *every failed fetch* -- console noise in the
 browser and a hard crash in Node, entirely separate from the caller's own error
 handling. The tests caught it; nothing else would have.
+
+### Never fan a cap you did not prove convex
+The tile joiner outline is a rectangle with tabs, which is emphatically not
+convex, and fanning it from a corner both covered the wrong area and emitted
+zero-area faces along every edge collinear with the origin. This is the third
+time a fan has been the wrong tool -- the terrain base and the building caps
+before it. Reach for earcut, and check `deviation` afterwards.
 
 ### Region solids pinch at diagonal corners
 Where two patches of one class touch at only a corner, the quads around that

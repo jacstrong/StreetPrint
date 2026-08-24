@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { DEFAULT_SPEC, makeSpec, specFromHash, specToHash, type ModelSpec } from '@street-print/spec';
 import { isPrintable } from '@street-print/core';
+import { metersPerDegreeLat, metersPerDegreeLon } from '@street-print/core';
+import type { Place } from '@street-print/sources';
 import { MapPicker, bboxFromCentre } from './MapPicker.tsx';
+import { PlaceSearch } from './PlaceSearch.tsx';
 import { Preview } from './Preview.tsx';
 import { useModelBuilder } from './useModelBuilder.ts';
 
@@ -38,6 +41,9 @@ export function App() {
   });
   const [widthKm, setWidthKm] = useState(2);
   const [heightKm, setHeightKm] = useState(2);
+  /** Width and height move together unless deliberately unlocked. */
+  const [linked, setLinked] = useState(true);
+  const [bedMm, setBedMm] = useState(256);
   const [layers, setLayers] = useState(
     restored?.layers ?? { ...DEFAULT_SPEC.layers, buildings: true, water: true, roads: true });
   const [surface, setSurface] = useState(restored?.surface ?? DEFAULT_SPEC.surface);
@@ -49,11 +55,44 @@ export function App() {
   const [waterDepthM, setWaterDepthM] = useState<number | null>(restored?.waterDepthM ?? null);
   const [sources, setSources] = useState(restored?.sources ?? DEFAULT_SPEC.sources);
 
+  /**
+   * The area actually being rendered, which lags what the map is showing.
+   *
+   * Panning and zooming used to start a build the moment the map settled, which
+   * is wrong whenever the settling was just a pause for thought. Framing is now
+   * committed explicitly; everything else still applies live, because those
+   * rebuilds come off the cache and cost nothing.
+   */
+  const [area, setArea] = useState(() => ({ centre, widthKm, heightKm }));
+
+  /**
+   * Whether the framing has moved enough to be worth re-rendering.
+   *
+   * Measured against the area's own size rather than exactly: MapLibre round
+   * trips the centre through Mercator and hands back a value drifting by a
+   * fraction of a metre, which would otherwise light the button up the instant
+   * anything jumped the map.
+   */
+  const areaDirty = (() => {
+    if (Math.abs(area.widthKm - widthKm) > 1e-6) return true;
+    if (Math.abs(area.heightKm - heightKm) > 1e-6) return true;
+
+    const movedM = Math.hypot(
+      (centre[0] - area.centre[0]) * metersPerDegreeLon(centre[1]),
+      (centre[1] - area.centre[1]) * metersPerDegreeLat(centre[1]),
+    );
+    // A fifth of a percent of the area: about 10 m across a 5 km model, which is
+    // well under one printed millimetre.
+    return movedM > Math.max(2, area.widthKm * 1000 * 0.002);
+  })();
+
+  const renderArea = () => setArea({ centre, widthKm, heightKm });
+
   const spec: ModelSpec = useMemo(
-    () => makeSpec(bboxFromCentre(centre[0], centre[1], widthKm, heightKm), {
+    () => makeSpec(bboxFromCentre(area.centre[0], area.centre[1], area.widthKm, area.heightKm), {
       print, resolution, label, layers, surface, waterDepthM, sources,
     }),
-    [centre, widthKm, heightKm, print, resolution, label, layers, surface, waterDepthM, sources],
+    [area, print, resolution, label, layers, surface, waterDepthM, sources],
   );
 
   // Every model is a permalink -- the same spec will drive server-side rendering.
@@ -61,9 +100,38 @@ export function App() {
     history.replaceState(null, '', `#${specToHash(spec)}`);
   }, [spec]);
 
-  const { busy, pending, progress, geometry, summary, error, download } =
+  const { busy, pending, progress, geometry, summary, error, download, downloadTiles } =
     useModelBuilder(spec, { interacting });
+
+  const setSize = (which: 'w' | 'h') => (value: number) => {
+    if (which === 'w') { setWidthKm(value); if (linked) setHeightKm(value); }
+    else { setHeightKm(value); if (linked) setWidthKm(value); }
+  };
+
+  /** Jumps to a search result, sizing the area to the place where it has an extent. */
+  const goTo = (place: Place) => {
+    setCentre([place.lon, place.lat]);
+    setLabel(place.short);
+    if (place.bbox) {
+      const km = (m: number) => Math.max(0.5, Math.min(40, m / 1000));
+      const w = km((place.bbox.east - place.bbox.west) * metersPerDegreeLon(place.lat));
+      const h = km((place.bbox.north - place.bbox.south) * metersPerDegreeLat(place.lat));
+      const size = Math.max(w, h);
+      if (linked) { setWidthKm(size); setHeightKm(size); }
+      else { setWidthKm(w); setHeightKm(h); }
+      setArea({ centre: [place.lon, place.lat], widthKm: linked ? size : w, heightKm: linked ? size : h });
+    } else {
+      setArea({ centre: [place.lon, place.lat], widthKm, heightKm });
+    }
+  };
   const printable = summary ? summary.reports.every((r) => isPrintable(r.report)) : false;
+  const oversized = summary
+    ? Math.max(summary.frame.widthMm, summary.frame.heightMm) > bedMm
+    : false;
+  const tileCount = summary && oversized
+    ? Math.max(1, Math.ceil(summary.frame.widthMm / Math.max(20, bedMm - 20)))
+      * Math.max(1, Math.ceil(summary.frame.heightMm / Math.max(20, bedMm - 20)))
+    : 0;
   const broken = summary?.reports.filter((r) => !isPrintable(r.report)) ?? [];
 
   const applyPreset = (p: Preset) => {
@@ -71,6 +139,7 @@ export function App() {
     setWidthKm(p.km);
     setHeightKm(p.km);
     setLabel(p.name);
+    setArea({ centre: p.centre, widthKm: p.km, heightKm: p.km });
     setLayers((l) => ({
       ...l, buildings: p.city, roads: p.city, water: true,
       railways: p.city, aeroways: p.city,
@@ -83,6 +152,7 @@ export function App() {
     <div className="app">
       <header className="topbar">
         <h1>street&#8203;<span>print</span></h1>
+        <PlaceSearch onPick={goTo} />
         <div className="presets">
           {PRESETS.map((p) => (
             <button key={p.name} onClick={() => applyPreset(p)}>{p.name}</button>
@@ -106,9 +176,16 @@ export function App() {
           {(busy || pending) && (
             <div className="overlay">
               <div className={busy ? 'spinner' : 'spinner idle'} />
-              <span>{busy ? (progress?.message ?? 'Working') : 'Waiting for you to settle'}</span>
-              {busy && progress && progress.fraction >= 0 && (
-                <div className="bar"><div style={{ width: `${progress.fraction * 100}%` }} /></div>
+              <span className="overlay-text">
+                {busy ? (progress?.message ?? 'Working') : 'Settling\u2026'}
+              </span>
+              {busy && (
+                <>
+                  <div className="bar">
+                    <div style={{ width: `${Math.round((progress?.overall ?? 0) * 100)}%` }} />
+                  </div>
+                  <b className="pct">{Math.round((progress?.overall ?? 0) * 100)}%</b>
+                </>
               )}
             </div>
           )}
@@ -116,14 +193,29 @@ export function App() {
         </section>
 
         <aside className="controls">
-          <Field label="Area width" value={`${widthKm.toFixed(2)} km`}>
+          <Field label={linked ? 'Area size' : 'Area width'} value={`${widthKm.toFixed(2)} km`}>
             <input type="range" min={0.5} max={40} step={0.25} value={widthKm}
-              onChange={(e) => setWidthKm(+e.target.value)} />
+              onChange={(e) => setSize('w')(+e.target.value)} />
           </Field>
-          <Field label="Area height" value={`${heightKm.toFixed(2)} km`}>
-            <input type="range" min={0.5} max={40} step={0.25} value={heightKm}
-              onChange={(e) => setHeightKm(+e.target.value)} />
-          </Field>
+          {!linked && (
+            <Field label="Area height" value={`${heightKm.toFixed(2)} km`}>
+              <input type="range" min={0.5} max={40} step={0.25} value={heightKm}
+                onChange={(e) => setSize('h')(+e.target.value)} />
+            </Field>
+          )}
+          <label className="check">
+            <input type="checkbox" checked={!linked}
+              onChange={(e) => {
+                setLinked(!e.target.checked);
+                if (!e.target.checked) setHeightKm(widthKm);
+              }} />
+            Set width and height separately
+          </label>
+
+          <button className={`render ${areaDirty ? 'dirty' : ''}`} onClick={renderArea}
+            disabled={!areaDirty || busy}>
+            {areaDirty ? 'Render this area' : 'Area is up to date'}
+          </button>
 
           <hr />
 
@@ -278,6 +370,11 @@ export function App() {
           <hr />
           <h2 className="section">Output</h2>
 
+          <Field label="Printer bed" value={`${bedMm} mm`}>
+            <input type="range" min={120} max={400} step={10} value={bedMm}
+              onChange={(e) => setBedMm(+e.target.value)} />
+          </Field>
+
           <label className="check strong">
             <input type="checkbox" checked={print.multiMaterial}
               onChange={(e) => setPrint({ ...print, multiMaterial: e.target.checked })} />
@@ -371,6 +468,21 @@ export function App() {
                 <button onClick={() => download('3mf')} disabled={busy}>Download 3MF</button>
                 <button onClick={() => download('stl')} disabled={busy} className="secondary">STL</button>
               </div>
+
+              {oversized && (
+                <>
+                  <div className="warn warn">
+                    This model is {summary.frame.widthMm.toFixed(0)} &times; {summary.frame.heightMm.toFixed(0)} mm,
+                    too big for a {bedMm} mm bed. Split it into interlocking tiles that
+                    key together one way only.
+                  </div>
+                  <div className="actions">
+                    <button onClick={() => downloadTiles(bedMm)} disabled={busy}>
+                      Download {tileCount} tiles (zip)
+                    </button>
+                  </div>
+                </>
+              )}
 
               <p className="attribution">{summary.attribution.join(' | ')}</p>
             </>

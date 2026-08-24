@@ -108,6 +108,9 @@ importers:
       '@street-print/spec':
         specifier: workspace:*
         version: link:../spec
+      fflate:
+        specifier: ^0.8.2
+        version: 0.8.3
 
   packages/sources:
     dependencies:

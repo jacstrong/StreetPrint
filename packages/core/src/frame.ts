@@ -27,15 +27,34 @@ export interface ModelFrame {
   zExaggeration: number;
 }
 
+/**
+ * Forces a frame onto a scale and elevation datum it would not choose itself.
+ *
+ * Tiles of one model must share both. Left to itself each tile would scale to
+ * its own longest side and zero its own lowest point, so neighbouring tiles
+ * would come out at different scales with their surfaces at different heights,
+ * and nothing would line up at the seams.
+ */
+export interface FrameDatum {
+  mmPerMeter: number;
+  minElevM: number;
+  maxElevM: number;
+}
+
 export function makeFrame(
   bbox: BBox,
   minElevM: number,
   maxElevM: number,
   print: PrintSettings,
+  datum?: FrameDatum,
 ): ModelFrame {
   const { widthM, heightM, centerLat, centerLon } = groundExtent(bbox);
   // sizeMm is the longest horizontal dimension; the other follows true ground aspect.
-  const mmPerMeter = print.sizeMm / Math.max(widthM, heightM);
+  const mmPerMeter = datum?.mmPerMeter ?? print.sizeMm / Math.max(widthM, heightM);
+  if (datum) {
+    minElevM = datum.minElevM;
+    maxElevM = datum.maxElevM;
+  }
   return {
     bbox, centerLat, centerLon, widthM, heightM,
     widthMm: widthM * mmPerMeter,

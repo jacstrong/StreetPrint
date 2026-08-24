@@ -73,6 +73,7 @@ export function useModelBuilder(spec: ModelSpec, options: BuilderOptions = {}) {
           break;
         case 'exported':
           downloadBytes(msg.bytes, msg.filename, msg.mime);
+          setState((s) => (s.busy ? { ...s, busy: false, progress: null } : s));
           break;
       }
     };
@@ -108,7 +109,17 @@ export function useModelBuilder(spec: ModelSpec, options: BuilderOptions = {}) {
     workerRef.current?.postMessage(req);
   }, []);
 
-  return { ...state, download };
+  /** Builds every tile of an oversized model and downloads them as one zip. */
+  const downloadTiles = useCallback((bedMm: number) => {
+    const worker = workerRef.current;
+    if (!worker) return;
+    const id = ++idRef.current;
+    setState((s) => ({ ...s, busy: true, pending: false, error: null }));
+    const req: WorkerRequest = { type: 'tiles', id, bedMm };
+    worker.postMessage(req);
+  }, []);
+
+  return { ...state, download, downloadTiles };
 }
 
 function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void {

@@ -1,10 +1,13 @@
+import { strToU8, zipSync } from 'fflate';
 import type { ModelSpec, PrintSettings } from '@street-print/spec';
 import { isValidBBox } from '@street-print/spec';
 import {
   analysePrint, applySurfaceLayers, buildBuildingSolids, buildInlaySolids,
-  buildTerrainSolid, exportStl, exportThreeMf, makeFrame, validateMesh,
-  type BuildingStats, type ModelFrame, type MeshReport, type PrintAnalysis,
-  type SurfaceInput, type SurfaceStats, type TriMesh,
+  buildTerrainSolid, buildTileJoiner, DEFAULT_JOINER, exportStl, exportThreeMf,
+  makeFrame, planTiles, validateMesh,
+  type BuildingStats, type FrameDatum, type ModelFrame, type MeshReport,
+  type PrintAnalysis, type SurfaceInput, type SurfaceStats, type TilePlan,
+  type TileSpec, type TriMesh,
 } from '@street-print/core';
 import {
   getElevationSource, getOsmSource, OvertureHttpSource, OvertureUnavailable,
@@ -17,7 +20,42 @@ export interface Progress {
   stage: Stage;
   /** 0..1 within the current stage, or -1 when indeterminate. */
   fraction: number;
+  /**
+   * 0..1 across the whole build, so a bar can move steadily instead of jumping.
+   *
+   * Stage weights are rough measurements, not guesses: fetching dominates on a
+   * cold cache and is nearly free on a warm one, which is why the fetch stages
+   * collapse when the data is already in hand.
+   */
+  overall: number;
   message: string;
+}
+
+/** Share of a build each stage accounts for, in order. */
+const STAGE_WEIGHTS: Array<[Stage, number]> = [
+  ['fetching', 0.32],
+  ['features', 0.28],
+  ['meshing', 0.28],
+  ['validating', 0.12],
+];
+
+function overallProgress(stage: Stage, fraction: number, skip: Set<Stage>): number {
+  let before = 0;
+  let total = 0;
+  for (const [s, w] of STAGE_WEIGHTS) if (!skip.has(s)) total += w;
+  if (total <= 0) return 1;
+
+  for (const [s, w] of STAGE_WEIGHTS) {
+    if (skip.has(s)) continue;
+    if (s === stage) {
+      // An indeterminate stage parks halfway through its band rather than
+      // pretending to a precision it does not have.
+      const within = fraction < 0 ? 0.5 : Math.max(0, Math.min(1, fraction));
+      return (before + w * within) / total;
+    }
+    before += w;
+  }
+  return stage === 'done' ? 1 : before / total;
 }
 
 export interface BuildOptions {
@@ -32,6 +70,13 @@ export interface BuildOptions {
   features?: OsmFeatures;
   /** Pre-fetched Overture footprints, bypassing the extractor service. */
   overtureBuildings?: BuildingFeature[];
+  /**
+   * Forces the scale and elevation datum, so tiles of one model agree.
+   * Without it each tile would scale to its own longest side.
+   */
+  datum?: FrameDatum;
+  /** Registration slab to merge into the terrain, for a tile of a larger model. */
+  tile?: TileSpec;
 }
 
 /**
@@ -106,12 +151,16 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
   if (!isValidBBox(spec.bbox)) throw new Error('invalid bounding box');
 
   const { signal, onProgress } = opts;
+  // Stages that will not run are dropped from the weighting, so a warm cache
+  // does not leave the bar sitting at 30% before it starts moving.
+  const skip = new Set<Stage>();
   const report = (stage: Stage, fraction: number, message: string) =>
-    onProgress?.({ stage, fraction, message });
+    onProgress?.({ stage, fraction, overall: overallProgress(stage, fraction, skip), message });
 
   const key = elevationCacheKey(spec);
   let grid = opts.cache?.get(key);
   const cached = grid !== undefined;
+  if (cached) skip.add('fetching');
 
   if (!grid) {
     report('fetching', 0, 'Fetching elevation tiles');
@@ -125,7 +174,9 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
   }
 
   // --- One Overpass round trip covers buildings, water and roads.
-  const wantsOsm = spec.layers.buildings || spec.layers.water || spec.layers.roads;
+  const wantsOsm = spec.layers.buildings || spec.layers.water || spec.layers.roads
+    || spec.layers.railways || spec.layers.aeroways;
+  if (!wantsOsm || opts.features) skip.add('features');
   let features: OsmFeatures | null = opts.features ?? null;
   let osmError: string | null = null;
 
@@ -143,7 +194,7 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
   }
 
   signal?.throwIfAborted();
-  report('meshing', -1, 'Building terrain');
+  report('meshing', 0.05, 'Shaping the surface');
 
   // Clamping produces a new grid rather than mutating the cached one.
   const clamped = spec.waterDepthM != null && grid.minM < -spec.waterDepthM
@@ -153,7 +204,7 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
   // Surface layers are carved in printed millimetres, so the horizontal scale
   // has to be known first. It depends only on the ground extent and the target
   // size, never on elevation, so a provisional frame is exact for this purpose.
-  const provisional = makeFrame(clamped.bbox, clamped.minM, clamped.maxM, spec.print);
+  const provisional = makeFrame(clamped.bbox, clamped.minM, clamped.maxM, spec.print, opts.datum);
 
   const roadInput = spec.layers.roads
     ? (features?.roads ?? []).filter((r) => r.rank <= spec.surface.maxRoadRank)
@@ -196,15 +247,26 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
   const working = carved?.grid ?? clamped;
   const surface = carved?.stats ?? null;
 
-  const { mesh, frame, vertexClasses } = buildTerrainSolid(working, spec.print, carved?.classes);
+  report('meshing', 0.3, 'Building terrain');
+  const built = buildTerrainSolid(working, spec.print, carved?.classes);
+  const frame = opts.datum
+    ? makeFrame(working.bbox, working.minM, working.maxM, spec.print, opts.datum)
+    : built.frame;
+  const vertexClasses = built.vertexClasses;
 
-  report('validating', -1, 'Checking mesh for printability');
+  // A tile carries its registration slab in the same object as the terrain, so
+  // the two merge into one printed piece rather than arriving as separate parts.
+  const joiner = opts.tile ? buildTileJoiner(opts.tile, DEFAULT_JOINER) : null;
+  const mesh = joiner ? mergeMeshes([built.mesh, joiner]) : built.mesh;
+
+  report('validating', 0.2, 'Checking terrain');
   const meshReport = validateMesh(mesh);
   const parts: ModelPart[] = [{ name: 'terrain', mesh, report: meshReport, vertexClasses }];
 
   // Coloured inlays fill the recesses just cut, so the same carve serves both a
   // single-material impression and a multi-material print.
   if (spec.print.multiMaterial && carved) {
+    report('meshing', 0.55, 'Building colour inlays');
     for (const inlay of buildInlaySolids(working, carved.reference, carved.classes, frame)) {
       parts.push({ name: inlay.name, mesh: inlay.mesh, report: validateMesh(inlay.mesh) });
     }
@@ -287,11 +349,12 @@ export async function buildModel(spec: ModelSpec, opts: BuildOptions = {}): Prom
     }
 
     signal?.throwIfAborted();
-    report('meshing', -1, `Extruding ${footprints.length.toLocaleString()} buildings`);
+    report('meshing', 0.7, `Extruding ${footprints.length.toLocaleString()} buildings`);
     const built = buildBuildingSolids(footprints, frame, working, spec.print);
     buildings = built.stats;
 
     if (built.stats.placed > 0) {
+      report('validating', 0.7, 'Checking buildings');
       parts.push({ name: 'buildings', mesh: built.mesh, report: validateMesh(built.mesh) });
     }
     describeBuildings(built.stats, analysis, spec.print.thinBuildings, footprintSource);
@@ -438,6 +501,95 @@ const PART_COLOURS: Record<string, string> = {
   paved: '#9a9a94',
 };
 
+/**
+ * Builds every tile of a model too large for one bed.
+ *
+ * Each tile is a full pipeline run over its own slice of geography, sharing the
+ * parent's scale and elevation datum so the pieces line up. Elevation and OSM
+ * data come from the shared caches, so the whole set costs about one fetch.
+ */
+export async function buildTiles(
+  spec: ModelSpec, bedMm: number, opts: BuildOptions = {},
+): Promise<{ plan: TilePlan; results: Array<{ tile: TileSpec; result: BuildResult }> }> {
+  const plan = planTiles(spec.bbox, spec.print, { bedMm });
+
+  // One pass over the whole area first, purely to fix the datum every tile
+  // must share. Cheap: it reuses the caches the tiles then hit.
+  const whole = await buildModel({ ...spec, resolution: Math.min(spec.resolution, 256) }, {
+    ...opts,
+    onProgress: (p) => opts.onProgress?.({ ...p, message: `Surveying the area: ${p.message}` }),
+  });
+  const datum: FrameDatum = {
+    mmPerMeter: plan.mmPerMeter,
+    minElevM: whole.frame.minElevM,
+    maxElevM: whole.frame.maxElevM,
+  };
+
+  const results: Array<{ tile: TileSpec; result: BuildResult }> = [];
+  for (const [i, tile] of plan.tiles.entries()) {
+    opts.signal?.throwIfAborted();
+    const result = await buildModel({ ...spec, bbox: tile.bbox, label: `${spec.label ?? 'tile'} ${tile.label}` }, {
+      ...opts,
+      datum,
+      tile,
+      onProgress: (p) => opts.onProgress?.({
+        ...p,
+        overall: (i + p.overall) / plan.tiles.length,
+        message: `Tile ${tile.label} (${i + 1}/${plan.tiles.length}): ${p.message}`,
+      }),
+    });
+    results.push({ tile, result });
+  }
+
+  return { plan, results };
+}
+
+/** Every tile as its own 3MF, bundled into one download. */
+export function exportTileBundle(
+  results: Array<{ tile: TileSpec; result: BuildResult }>, baseName: string,
+): ExportedFile {
+  const entries: Record<string, Uint8Array> = {};
+  for (const { tile, result } of results) {
+    const file = exportModel(result, '3mf');
+    entries[`${baseName}_${tile.label}.3mf`] = file.bytes;
+  }
+  entries['README.txt'] = strToU8(tileReadme(results));
+
+  return {
+    filename: `${baseName}_tiles.zip`,
+    mime: 'application/zip',
+    bytes: zipSync(entries, { level: 6 }),
+  };
+}
+
+function tileReadme(results: Array<{ tile: TileSpec; result: BuildResult }>): string {
+  const cols = Math.max(...results.map((r) => r.tile.col)) + 1;
+  const rows = Math.max(...results.map((r) => r.tile.row)) + 1;
+  const grid = Array.from({ length: rows }, (_, row) =>
+    Array.from({ length: cols }, (_, col) =>
+      results.find((r) => r.tile.row === row && r.tile.col === col)?.tile.label ?? '--',
+    ).join('  '),
+  ).join('\n  ');
+
+  const one = results[0];
+  return [
+    `street-print tiles`,
+    ``,
+    `${results.length} pieces, ${cols} across by ${rows} down. Row A is the north edge.`,
+    ``,
+    `  ${grid}`,
+    ``,
+    `Each tile is about ${one.tile.widthMm.toFixed(0)} x ${one.tile.heightMm.toFixed(0)} mm.`,
+    ``,
+    `Underneath each piece is a slab with tabs along its east and south edges and`,
+    `matching notches on the west and north, so neighbours only fit together one`,
+    `way. Print every tile in the same orientation and assemble row by row.`,
+    ``,
+    results[0].result.attribution.join('\n'),
+    ``,
+  ].join('\n');
+}
+
 export type ExportFormat = 'stl' | '3mf';
 
 export interface ExportedFile {
@@ -472,6 +624,10 @@ export function exportModel(result: BuildResult, format: ExportFormat): Exported
       },
     ),
   };
+}
+
+export function mergeMeshes(meshes: TriMesh[]): TriMesh {
+  return mergeParts(meshes.map((mesh, i) => ({ name: String(i), mesh, report: null as never })));
 }
 
 function mergeParts(parts: ModelPart[]): TriMesh {
